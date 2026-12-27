@@ -1,0 +1,499 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Cosori SmartSync</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-2: #243247;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+    }
+    .wrap {
+      max-width: 520px;
+      margin: 0 auto;
+      padding: 14px 14px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 2px 2px 0;
+    }
+    .brand { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+    .pills { display: flex; gap: 6px; align-items: center; }
+    .pill {
+      font-size: 11px; font-weight: 600;
+      padding: 4px 8px; border-radius: 999px;
+      background: var(--card); border: 1px solid var(--border);
+      color: var(--muted); display: inline-flex; align-items: center; gap: 5px;
+    }
+    .pill.dry { color: var(--amber); border-color: rgba(245,158,11,0.45); background: rgba(245,158,11,0.12); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,0.7); }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px;
+    }
+    .weight-row {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+    }
+    .weight-val {
+      font-size: 46px; font-weight: 800; letter-spacing: -0.03em; line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+    .weight-unit { font-size: 20px; font-weight: 600; color: var(--muted); margin-left: 4px; }
+    .stable-badge {
+      font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+      padding: 5px 10px; border-radius: 999px;
+      background: rgba(148,163,184,0.15); color: var(--muted);
+    }
+    .stable-badge.yes { background: rgba(34,197,94,0.16); color: var(--green); }
+
+    .toast {
+      display: none;
+      padding: 11px 14px; border-radius: 12px;
+      font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--card-2);
+    }
+    .toast.show { display: block; }
+    .toast.ok { border-color: rgba(34,197,94,0.5); background: rgba(34,197,94,0.14); color: #bbf7d0; }
+    .toast.warn { border-color: rgba(245,158,11,0.5); background: rgba(245,158,11,0.14); color: #fde68a; }
+    .toast.err { border-color: rgba(239,68,68,0.5); background: rgba(239,68,68,0.14); color: #fecaca; }
+
+    .active-head {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    }
+    .active-name { font-size: 17px; font-weight: 700; line-height: 1.25; }
+    .active-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .macros {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 12px;
+    }
+    .macro {
+      background: rgba(15,23,42,0.55); border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px 4px; text-align: center;
+    }
+    .macro .v { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .macro .l { font-size: 10px; color: var(--muted); text-transform: uppercase; margin-top: 2px; }
+
+    .meals { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+    .meal-btn {
+      flex: 1 0 auto; min-height: 36px; padding: 6px 11px;
+      border-radius: 999px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--muted);
+      font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .meal-btn.active {
+      background: rgba(56,189,248,0.16); color: var(--accent);
+      border-color: rgba(56,189,248,0.6);
+    }
+
+    input[type="text"], input[type="search"] {
+      width: 100%; height: 44px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      padding: 0 12px; font-size: 16px; outline: none;
+    }
+    input:focus { border-color: var(--accent); }
+    .input-row { display: flex; gap: 8px; margin-top: 10px; }
+    .btn {
+      height: 44px; padding: 0 14px; border-radius: 12px; border: none;
+      font-size: 14px; font-weight: 700; cursor: pointer; white-space: nowrap;
+    }
+    .btn-primary { background: var(--accent); color: #082f49; }
+    .btn-ghost {
+      height: 32px; padding: 0 10px; border-radius: 8px;
+      background: rgba(148,163,184,0.14); color: var(--text);
+      border: 1px solid var(--border); font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .note-input { margin-top: 8px; height: 38px; font-size: 14px; }
+
+    .section-head {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .section-title {
+      font-size: 12px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--muted);
+    }
+    .food-list { display: flex; flex-direction: column; gap: 6px; }
+    .food-item {
+      width: 100%; text-align: left;
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 12px; padding: 11px 12px; color: var(--text);
+      cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .food-item:active { background: var(--card-2); border-color: var(--accent); }
+    .food-item .fn { font-size: 14px; font-weight: 600; }
+    .food-item .fb { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .food-item .fk { font-size: 13px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+    .empty { font-size: 13px; color: var(--muted); text-align: center; padding: 10px 0; }
+    .tabs { display: flex; gap: 6px; }
+    .tab-btn {
+      font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 999px;
+      background: transparent; border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .tab-btn.active { background: var(--card-2); color: var(--text); border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header class="topbar">
+      <div class="brand">Cosori SmartSync</div>
+      <div class="pills">
+        <span id="dryPill" class="pill dry" style="display:none">DRY RUN</span>
+        <span id="scalePill" class="pill">
+          <span id="scaleDot" class="dot"></span>
+          <span id="scaleLabel">Waiting for scale…</span>
+        </span>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="weight-row">
+        <div>
+          <span id="weightVal" class="weight-val">0.0</span><span id="weightUnit" class="weight-unit">g</span>
+        </div>
+        <span id="stableBadge" class="stable-badge">offline</span>
+      </div>
+    </section>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <section id="activeCard" class="card" style="display:none">
+      <div class="active-head">
+        <div>
+          <div id="activeName" class="active-name"></div>
+          <div id="activeSub" class="active-sub"></div>
+        </div>
+        <button id="clearBtn" class="btn-ghost" type="button">Clear</button>
+      </div>
+      <div class="macros">
+        <div class="macro"><div id="mKcal" class="v">0</div><div class="l">kcal</div></div>
+        <div class="macro"><div id="mCarb" class="v">0</div><div class="l">carbs</div></div>
+        <div class="macro"><div id="mProt" class="v">0</div><div class="l">prot</div></div>
+        <div class="macro"><div id="mFat" class="v">0</div><div class="l">fat</div></div>
+        <div class="macro"><div id="mSalt" class="v">0</div><div class="l">salt</div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="meals" id="mealPills">
+        <button type="button" class="meal-btn active" data-meal="">Auto</button>
+        <button type="button" class="meal-btn" data-meal="Breakfast">Breakfast</button>
+        <button type="button" class="meal-btn" data-meal="Lunch">Lunch</button>
+        <button type="button" class="meal-btn" data-meal="Dinner">Dinner</button>
+        <button type="button" class="meal-btn" data-meal="Snacks">Snacks</button>
+      </div>
+
+      <form id="lookupForm" class="input-row">
+        <input id="queryInput" type="search" inputmode="text" autocomplete="off"
+               placeholder="Search food name or scan barcode…" />
+        <button id="scanBtn" class="btn btn-primary" type="submit">Go</button>
+      </form>
+      <input id="noteInput" class="note-input" type="text" placeholder="Optional note for this entry…" />
+    </section>
+
+    <section id="resultsCard" class="card" style="display:none">
+      <div class="section-head">
+        <span class="section-title">Search Results</span>
+        <button id="clearSearchBtn" class="btn-ghost" type="button">Hide</button>
+      </div>
+      <div id="resultsList" class="food-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <span class="section-title">Quick Foods</span>
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="recent">Recent</button>
+          <button type="button" class="tab-btn" data-tab="top">Top</button>
+          <button id="refreshQuickBtn" class="btn-ghost" type="button">↻</button>
+        </div>
+      </div>
+      <div id="quickList" class="food-list"><div class="empty">Loading…</div></div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      meal: "",
+      quickTab: "recent",
+      quickData: { recent: [], top: [] },
+      lastEventKey: null,
+      searchTimer: null,
+      toastTimer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const fmt = (n, d = 1) => Number(n || 0).toFixed(d);
+    const isBarcode = (s) => /^\d{8,14}$/.test(s);
+
+    function showToast(msg, kind = "ok", ms = 4500) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.className = `toast show ${kind}`;
+      clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => { el.className = "toast"; }, ms);
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderFoodList(container, items, emptyText) {
+      if (!items || !items.length) {
+        container.innerHTML = `<div class="empty">${escapeHtml(emptyText)}</div>`;
+        return;
+      }
+      container.innerHTML = items.map((f) => {
+        const p = f.per_100g || {};
+        const sub = [
+          f.brand,
+          `${fmt(p.carbs_100g)}c · ${fmt(p.protein_100g)}p · ${fmt(p.fat_100g)}f / 100g`,
+        ].filter(Boolean).join(" — ");
+        return `
+          <button type="button" class="food-item" data-id="${escapeHtml(f.food_id || "")}"
+                  data-barcode="${escapeHtml(f.barcode || "")}">
+            <div>
+              <div class="fn">${escapeHtml(f.name)}</div>
+              <div class="fb">${escapeHtml(sub)}</div>
+            </div>
+            <div class="fk">${fmt(p.calories_100g, 0)} kcal</div>
+          </button>
+        `;
+      }).join("");
+
+      container.querySelectorAll(".food-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.dataset.id;
+          const barcode = btn.dataset.barcode;
+          if (id) selectFood(id);
+          else if (barcode) scanBarcode(barcode);
+        });
+      });
+    }
+
+    async function apiJson(url, opts = {}) {
+      const res = await fetch(url, opts);
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        const detail = data?.detail;
+        const msg = typeof detail === "string"
+          ? detail
+          : (detail?.status === "not_found" ? "Not found in SparkyFitness" : `HTTP ${res.status}`);
+        throw new Error(msg);
+      }
+      return data;
+    }
+
+    function optionalBodyFields() {
+      const body = {};
+      if (state.meal) body.meal_type = state.meal;
+      const note = $("noteInput").value.trim();
+      if (note) body.notes = note;
+      return body;
+    }
+
+    async function scanBarcode(code) {
+      try {
+        const res = await apiJson("/scan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ barcode: code, ...optionalBodyFields() }),
+        });
+        const where = res.pushed_to_scale ? "pushed to scale" : "queued for scale";
+        showToast(`${res.food.name} (${res.food.source}) — ${where}`, "ok");
+        $("queryInput").value = "";
+        $("resultsCard").style.display = "none";
+        pollStatus();
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`, "err");
+      }
+    }
+
+    async function selectFood(foodId) {
+      try {
+        const res = await apiJson("/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ food_id: foodId, ...optionalBodyFields() }),
+        });
+        const where = res.pushed_to_scale ? "pushed to scale" : "queued for scale";
+        showToast(`${res.food.name} — ${where}`, "ok");
+        $("resultsCard").style.display = "none";
+        pollStatus();
+      } catch (err) {
+        showToast(`Select failed: ${err.message}`, "err");
+      }
+    }
+
+    async function runSearch(q) {
+      const clean = q.trim();
+      if (!clean || isBarcode(clean)) {
+        $("resultsCard").style.display = "none";
+        return;
+      }
+      try {
+        const data = await apiJson(`/foods/search?q=${encodeURIComponent(clean)}&limit=15`);
+        $("resultsCard").style.display = "block";
+        renderFoodList($("resultsList"), data.results, "No matching foods found.");
+      } catch (err) {
+        showToast(`Search error: ${err.message}`, "err");
+      }
+    }
+
+    async function loadQuickFoods() {
+      try {
+        const data = await apiJson("/foods/quick?limit=10");
+        state.quickData = { recent: data.recent || [], top: data.top || [] };
+        renderQuickTab();
+      } catch (err) {
+        $("quickList").innerHTML = `<div class="empty">Could not load quick foods (${escapeHtml(err.message)})</div>`;
+      }
+    }
+
+    function renderQuickTab() {
+      const items = state.quickData[state.quickTab] || [];
+      renderFoodList($("quickList"), items, `No ${state.quickTab} foods yet.`);
+    }
+
+    async function pollStatus() {
+      try {
+        const s = await apiJson("/status");
+        const sc = s.scale || {};
+        $("dryPill").style.display = s.dry_run ? "inline-flex" : "none";
+        $("scaleDot").className = sc.connected ? "dot on" : "dot";
+        const bat = sc.battery_percent != null ? ` • ${sc.battery_percent}%` : "";
+        $("scaleLabel").textContent = sc.connected ? `Connected${bat}` : "Waiting for scale…";
+
+        const w = sc.latest_weight_g;
+        $("weightVal").textContent = w != null ? fmt(w, 1) : "—";
+        $("weightUnit").textContent = sc.latest_unit || "g";
+        const sb = $("stableBadge");
+        if (!sc.connected) {
+          sb.textContent = "offline";
+          sb.className = "stable-badge";
+        } else if (sc.is_stable) {
+          sb.textContent = "stable";
+          sb.className = "stable-badge yes";
+        } else {
+          sb.textContent = "settling";
+          sb.className = "stable-badge";
+        }
+
+        if (s.active_food) {
+          $("activeCard").style.display = "block";
+          $("activeName").textContent = s.active_food.name;
+          $("activeSub").textContent = [
+            s.active_food.brand,
+            s.active_meal_type,
+            s.active_food.source,
+          ].filter(Boolean).join(" • ");
+          const live = s.active_scaled || {};
+          $("mKcal").textContent = fmt(live.calories_kcal, 0);
+          $("mCarb").textContent = `${fmt(live.carbs_g)}g`;
+          $("mProt").textContent = `${fmt(live.protein_g)}g`;
+          $("mFat").textContent = `${fmt(live.fat_g)}g`;
+          $("mSalt").textContent = `${fmt(live.salt_g, 2)}g`;
+        } else {
+          $("activeCard").style.display = "none";
+        }
+
+        if (s.last_event) {
+          const ev = s.last_event;
+          const key = JSON.stringify(ev);
+          if (state.lastEventKey !== null && key !== state.lastEventKey) {
+            if (ev.status === "logged") {
+              showToast(`Logged ${fmt(ev.weight_g)}g of ${ev.food} (${ev.meal_type})`, "ok", 6000);
+            } else if (ev.status === "dry_run") {
+              showToast(`[DRY RUN] Would log ${fmt(ev.weight_g)}g of ${ev.food}`, "warn", 6000);
+            } else if (ev.status === "rejected") {
+              showToast(`Rejected tick (${ev.reason}): ${fmt(ev.weight_g)}g`, "warn", 5000);
+            } else if (ev.status === "error") {
+              showToast(`Log error: ${ev.reason}`, "err", 6000);
+            }
+          }
+          state.lastEventKey = key;
+        }
+      } catch (_) {
+        $("scaleDot").className = "dot";
+        $("scaleLabel").textContent = "Bridge unreachable";
+      }
+    }
+
+    // Wire events
+    $("mealPills").querySelectorAll(".meal-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("mealPills").querySelectorAll(".meal-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.meal = btn.dataset.meal;
+      });
+    });
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.quickTab = btn.dataset.tab;
+        renderQuickTab();
+      });
+    });
+
+    $("queryInput").addEventListener("input", (e) => {
+      clearTimeout(state.searchTimer);
+      const val = e.target.value;
+      state.searchTimer = setTimeout(() => runSearch(val), 250);
+    });
+
+    $("lookupForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(state.searchTimer);
+      const val = $("queryInput").value.trim();
+      if (!val) return;
+      if (isBarcode(val)) scanBarcode(val);
+      else runSearch(val);
+    });
+
+    $("clearBtn").addEventListener("click", async () => {
+      await fetch("/clear", { method: "POST" });
+      pollStatus();
+    });
+    $("clearSearchBtn").addEventListener("click", () => {
+      $("resultsCard").style.display = "none";
+    });
+    $("refreshQuickBtn").addEventListener("click", loadQuickFoods);
+
+    pollStatus();
+    loadQuickFoods();
+    setInterval(pollStatus, 600);
+  </script>
+</body>
+</html>

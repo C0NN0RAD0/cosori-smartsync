@@ -18,11 +18,14 @@ from dataclasses import dataclass
 import datetime as dt
 import logging
 import os
+from pathlib import Path
 import sys
+import time
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from scale_client import CosoriScaleClient
@@ -64,6 +67,7 @@ class BridgeConfig:
     entry_note: str = "Logged via Cosori Smart Scale"
     min_weight_g: float = 1.0
     stale_reading_seconds: float = 10.0
+    tick_debounce_seconds: float = 2.0
     reconnect_delay_seconds: float = 3.0
     enable_stdin: bool = True
     host: str = "0.0.0.0"
@@ -90,6 +94,7 @@ class BridgeConfig:
             ),
             min_weight_g=float(os.environ.get("MIN_WEIGHT_G", "1.0")),
             stale_reading_seconds=float(os.environ.get("STALE_READING_SECONDS", "10.0")),
+            tick_debounce_seconds=float(os.environ.get("TICK_DEBOUNCE_SECONDS", "2.0")),
             reconnect_delay_seconds=float(os.environ.get("RECONNECT_DELAY_SECONDS", "3.0")),
             enable_stdin=_parse_bool(os.environ.get("ENABLE_STDIN"), True),
             host=os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
@@ -117,6 +122,7 @@ class BridgeOrchestrator:
         self.active_meal_type: str | None = None
         self.active_notes: str | None = None
         self.last_event: dict[str, Any] | None = None
+        self._last_confirmed_tick_monotonic: float | None = None
 
         self._running = False
         self._tasks: list[asyncio.Task[Any]] = []
@@ -152,30 +158,17 @@ class BridgeOrchestrator:
 
         await self.sparky.close()
 
-    async def handle_barcode(
+    async def _activate_food(
         self,
-        barcode: str,
+        food: SparkyFood,
         meal_type: str | None = None,
         notes: str | None = None,
     ) -> dict[str, Any]:
-        """Look up a barcode via SparkyFitness and push its macros to the scale."""
-        clean_barcode = (barcode or "").strip()
-        if not clean_barcode:
-            raise ValueError("Barcode cannot be empty")
-
         resolved_meal = meal_type or (
             infer_meal_type()
             if self.config.default_meal_type.lower() == "auto"
             else self.config.default_meal_type
         )
-
-        food = await self.sparky.lookup_barcode(clean_barcode)
-        if food is None:
-            result = {"status": "not_found", "barcode": clean_barcode}
-            self.last_event = result
-            _LOGGER.warning("Barcode %s not found in SparkyFitness", clean_barcode)
-            return result
-
         self.active_food = food
         self.active_meal_type = resolved_meal
         self.active_notes = notes
@@ -207,10 +200,81 @@ class BridgeOrchestrator:
         self.last_event = result
         return result
 
+    async def handle_barcode(
+        self,
+        barcode: str,
+        meal_type: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Look up a barcode via SparkyFitness and push its macros to the scale."""
+        clean_barcode = (barcode or "").strip()
+        if not clean_barcode:
+            raise ValueError("Barcode cannot be empty")
+
+        food = await self.sparky.lookup_barcode(clean_barcode)
+        if food is None:
+            result = {"status": "not_found", "barcode": clean_barcode}
+            self.last_event = result
+            _LOGGER.warning("Barcode %s not found in SparkyFitness", clean_barcode)
+            return result
+
+        return await self._activate_food(food, meal_type=meal_type, notes=notes)
+
+    async def select_food(
+        self,
+        food_id: str,
+        *,
+        meal_type: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Select a non-barcode food by SparkyFitness ID and push it to the scale."""
+        clean_id = (food_id or "").strip()
+        if not clean_id:
+            raise ValueError("food_id cannot be empty")
+
+        food = await self.sparky.get_food_by_id(clean_id)
+        if food is None:
+            result = {"status": "not_found", "food_id": clean_id}
+            self.last_event = result
+            _LOGGER.warning("Food ID %s not found in SparkyFitness", clean_id)
+            return result
+
+        return await self._activate_food(food, meal_type=meal_type, notes=notes)
+
+    async def search_foods(self, query: str, *, limit: int = 15) -> list[dict[str, Any]]:
+        """Search SparkyFitness foods and return compact summaries."""
+        clean = (query or "").strip()
+        if not clean:
+            raise ValueError("Search query cannot be empty")
+        foods = await self.sparky.search_foods(clean, limit=limit)
+        return [f.summary() for f in foods]
+
+    async def get_quick_foods(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+        """Return recent and top foods from SparkyFitness as compact summaries."""
+        data = await self.sparky.get_recent_and_top_foods(limit=limit)
+        return {
+            "recent": [f.summary() for f in data.get("recent", [])],
+            "top": [f.summary() for f in data.get("top", [])],
+        }
+
     async def handle_tick_confirm(self, final_weight_g: float) -> dict[str, Any]:
         """Handle physical tick confirmation from the scale with guardrails."""
         food = self.active_food
         meal_type = self.active_meal_type or infer_meal_type()
+
+        now_mono = time.monotonic()
+        if (
+            self._last_confirmed_tick_monotonic is not None
+            and (now_mono - self._last_confirmed_tick_monotonic) < self.config.tick_debounce_seconds
+        ):
+            result = {
+                "status": "ignored",
+                "reason": "debounced",
+                "weight_g": final_weight_g,
+            }
+            self.last_event = result
+            _LOGGER.info("Ignoring debounced tick at %.1fg", final_weight_g)
+            return result
 
         if food is None:
             result = {
@@ -272,6 +336,7 @@ class BridgeOrchestrator:
                 meal_type,
                 notes=resolved_note,
             )
+            self._last_confirmed_tick_monotonic = time.monotonic()
             self.active_food = None
             self.active_meal_type = None
             self.active_notes = None
@@ -310,6 +375,7 @@ class BridgeOrchestrator:
             _LOGGER.error("Failed to log %r (%.1fg): %s", food.name, final_weight_g, err)
             return result
 
+        self._last_confirmed_tick_monotonic = time.monotonic()
         self.active_food = None
         self.active_meal_type = None
         self.active_notes = None
@@ -344,10 +410,25 @@ class BridgeOrchestrator:
             "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
             "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
         }
+        active_scaled: dict[str, float] | None = None
+        if self.active_food is not None:
+            weight_g = max(0.0, float(scale_info["latest_weight_g"] or 0.0))
+            per100 = self.active_food.to_per_100g()
+            factor = weight_g / 100.0
+            active_scaled = {
+                "weight_g": round(weight_g, 1),
+                "calories_kcal": round(per100["calories_100g"] * factor, 1),
+                "carbs_g": round(per100["carbs_100g"] * factor, 1),
+                "protein_g": round(per100["protein_100g"] * factor, 1),
+                "fat_g": round(per100["fat_100g"] * factor, 1),
+                "salt_g": round(per100["salt_100g"] * factor, 2),
+            }
+
         return {
             "dry_run": self.config.dry_run,
             "scale": scale_info,
             "active_food": self.active_food.summary() if self.active_food else None,
+            "active_scaled": active_scaled,
             "active_meal_type": self.active_meal_type,
             "last_event": self.last_event,
         }
@@ -439,6 +520,21 @@ class ScanRequest(BaseModel):
     )
 
 
+class SelectFoodRequest(BaseModel):
+    food_id: str = Field(..., description="SparkyFitness food UUID to load onto the scale.")
+    meal_type: str | None = Field(
+        default=None,
+        description="Optional meal type name (e.g. 'Lunch') or UUID.",
+    )
+    notes: str | None = Field(
+        default=None,
+        description="Optional markdown note attached to the logged SparkyFitness entry.",
+    )
+
+
+UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
+
+
 def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
     """Create the FastAPI app wired to the given (or env-configured) orchestrator."""
     owns_lifecycle = orchestrator is None
@@ -466,9 +562,52 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
     app = FastAPI(title="Cosori SmartSync Bridge", version="0.1.0", lifespan=lifespan)
     app.state.orchestrator = orchestrator
 
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> HTMLResponse:
+        if not UI_HTML_PATH.exists():
+            raise HTTPException(status_code=404, detail="ui.html not found")
+        return HTMLResponse(content=UI_HTML_PATH.read_text(encoding="utf-8"))
+
     @app.get("/status")
     async def get_status() -> dict[str, Any]:
         return orchestrator.get_status()
+
+    @app.get("/foods/quick")
+    async def quick_foods(limit: int = Query(default=10, ge=1, le=50)) -> dict[str, Any]:
+        try:
+            return await orchestrator.get_quick_foods(limit=limit)
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.get("/foods/search")
+    async def search_foods(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=15, ge=1, le=50),
+    ) -> dict[str, Any]:
+        try:
+            results = await orchestrator.search_foods(q, limit=limit)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+        return {"query": q, "results": results}
+
+    @app.post("/select")
+    async def select_food(body: SelectFoodRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.select_food(
+                body.food_id,
+                meal_type=body.meal_type,
+                notes=body.notes,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
 
     @app.post("/scan")
     async def scan_barcode(body: ScanRequest) -> dict[str, Any]:

@@ -155,7 +155,8 @@ class SparkyFood:
             if isinstance(variants, list) and variants and isinstance(variants[0], dict):
                 variant = variants[0]
             else:
-                variant = {}
+                # Fall back to flat top-level nutrient fields if no variant object exists.
+                variant = food
 
         # Support legacy OpenAPI FoodVariant shape where nutrients live under `data`.
         nutrients = variant.get("data") if isinstance(variant.get("data"), dict) else variant
@@ -268,6 +269,9 @@ class SparkyFood:
             "barcode": self.barcode,
             "source": self.source,
             "food_id": self.food_id,
+            "variant_id": self.variant_id,
+            "serving_size": self.serving_size,
+            "serving_unit": self.serving_unit,
             "per_100g": {k: round(v, 2) for k, v in self.to_per_100g().items()},
         }
 
@@ -378,6 +382,87 @@ class SparkyClient:
         if not isinstance(data, dict):
             return None
         return SparkyFood.from_api_response(data, barcode=clean)
+
+    async def search_foods(
+        self,
+        query: str,
+        *,
+        limit: int = 15,
+        broad_match: bool = True,
+    ) -> list[SparkyFood]:
+        """Search SparkyFitness's local food library by name."""
+        clean = (query or "").strip()
+        if not clean:
+            return []
+
+        response = await self._client.get(
+            self._url("/foods"),
+            params={
+                "name": clean,
+                "broadMatch": "true" if broad_match else "false",
+                "limit": limit,
+            },
+            headers=self._headers(),
+        )
+        self._raise_for_status(response)
+        data = response.json()
+        raw_list = data.get("searchResults", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        foods: list[SparkyFood] = []
+        for item in raw_list:
+            if isinstance(item, dict):
+                parsed = SparkyFood.from_api_response(item)
+                if parsed is not None:
+                    foods.append(parsed)
+        return foods
+
+    async def get_recent_and_top_foods(
+        self,
+        *,
+        limit: int = 10,
+    ) -> dict[str, list[SparkyFood]]:
+        """Fetch recent and most-used foods from SparkyFitness."""
+        response = await self._client.get(
+            self._url("/foods"),
+            params={"limit": limit},
+            headers=self._headers(),
+        )
+        self._raise_for_status(response)
+        data = response.json()
+        if not isinstance(data, dict):
+            return {"recent": [], "top": []}
+
+        def _parse_list(items: Any) -> list[SparkyFood]:
+            out: list[SparkyFood] = []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        parsed = SparkyFood.from_api_response(item)
+                        if parsed is not None:
+                            out.append(parsed)
+            return out
+
+        return {
+            "recent": _parse_list(data.get("recentFoods")),
+            "top": _parse_list(data.get("topFoods")),
+        }
+
+    async def get_food_by_id(self, food_id: str) -> SparkyFood | None:
+        """Fetch a single food by UUID from SparkyFitness."""
+        clean = (food_id or "").strip()
+        if not clean:
+            raise ValueError("food_id cannot be empty")
+
+        response = await self._client.get(
+            self._url(f"/foods/{clean}"),
+            headers=self._headers(),
+        )
+        if response.status_code == 404:
+            return None
+        self._raise_for_status(response)
+        data = response.json()
+        if not isinstance(data, dict):
+            return None
+        return SparkyFood.from_api_response(data)
 
     async def save_food(self, food: SparkyFood) -> SparkyFood:
         """Persist an external food into SparkyFitness's local library.
