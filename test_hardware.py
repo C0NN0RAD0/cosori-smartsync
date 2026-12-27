@@ -97,6 +97,9 @@ async def run(args: argparse.Namespace) -> int:
         await client.connect(timeout=12.0)
         bat = f"{client.battery_percent}%" if client.battery_percent is not None else "unknown"
         print(f"Connected! Handshake OK. Battery: {bat}")
+        if client.presets:
+            names = ", ".join(f"[{p.slot_id}] {p.name}" for p in client.presets)
+            print(f"Scale presets ({len(client.presets)}): {names}")
 
         profile = await client.send_nutrition_profile(
             calories_100g=args.calories,

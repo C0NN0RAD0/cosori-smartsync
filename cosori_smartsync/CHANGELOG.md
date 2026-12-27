@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.7
+- Added built-in Cosori scale preset support (`0x4443`): presets are loaded automatically on connect, selectable from the WebUI **Scale** tab (`GET /presets`, `POST /presets/{slot_id}`), and tracked via physical `<` / `>` button presses (`0x444A`).
+- When logging a scale preset on Tick (`✓`), SmartSync first checks SparkyFitness for an exact-name match (case-insensitive) to avoid duplicate foods.
+- Added diagnostic `INFO` logging for any unhandled inbound VSV3 frames to assist with reverse-engineering custom preset saves.
+
 ## 0.2.6
 - Fixed `VSV3 K1 key is not established` race: `CosoriScaleClient.connected` now stays `False` until the VSV3 handshake completes, and `_activate_food` gracefully queues foods if a push fails mid-disconnect.
 - Fixed quoted MQTT barcode payloads (e.g. `"7394376616037"` from Home Assistant's MQTT Publish UI) causing SparkyFitness HTTP 400 errors.

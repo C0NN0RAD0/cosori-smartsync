@@ -25,7 +25,7 @@ flowchart LR
 
 - **Full Two-Way Native Scale UX** — Streams live calories, carbs, protein, fat, and salt directly onto the Cosori screen (matching VeSync's cadence and 20-byte chunking for rock-solid display updates) and logs the final stabilized weight when you press the physical **tick (✓)** button.
 - **SparkyFitness-First Lookup & Auto-Cache** — Queries your own SparkyFitness instance (`x-api-key`) so it uses your local DB first and falls back to your configured external providers (e.g. OpenFoodFacts), auto-saving new foods via `POST /api/foods` and matching serving units.
-- **Non-Barcode Foods & Mobile Kitchen UI** — Zero-CDN dark-mode web UI served at `/` (and as a Home Assistant sidebar Ingress panel) with live weight readout, **Recent / Top** foods, instant search, meal-type override, and entry notes.
+- **Non-Barcode Foods & Mobile Kitchen UI** — Zero-CDN dark-mode web UI served at `/` (and as a Home Assistant sidebar Ingress panel) with live weight readout, **Recent / Top / Scale** presets, instant search, meal-type override, and entry notes.
 - **Multiple Input Methods** — Web UI, USB / 2.4GHz / Bluetooth HID barcode scanners (`evdev` on headless Linux or `stdin` in a terminal), iOS Shortcuts (`POST /scan`), and Home Assistant MQTT (`command/scan`, `command/select`, `command/clear`).
 - **Home Assistant Native App + MQTT Auto-Discovery** — One-click repository install with BlueZ `host_dbus`, Ingress, automatic Supervisor Mosquitto discovery, and 7 auto-discovered entities (sensors + `Scan Barcode` text input + `Clear Food` button).
 - **Flexible Security & Guardrails** — Optional password login (`WEB_PASSWORD`), IP/CIDR/hostname bypass (`AUTH_BYPASS_HOSTS`), allowlist-only mode (`AUTH_BYPASS_HOSTS_ONLY=true`), `DRY_RUN=true` default, minimum weight check, stale-reading rejection, and tick debouncing.
@@ -183,6 +183,8 @@ Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) 
 | `GET` | `/foods/quick?limit=10` | Recent and top foods from SparkyFitness |
 | `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name |
 | `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food |
+| `GET` | `/presets` | List built-in / saved quick-food presets read from the connected scale (`0x4443`) |
+| `POST` | `/presets/{slot_id}` | Select a scale preset by slot ID (optional `meal_type`, `notes`) |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
 | `POST` | `/auth/login` | `{"password": "..."}` — issue a signed 30-day `HttpOnly` session cookie |
 | `POST` | `/auth/logout` | Clear the session cookie |

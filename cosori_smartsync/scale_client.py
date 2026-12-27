@@ -54,6 +54,7 @@ CMD_KEY_NEGOTIATION = 0x4201
 CMD_BIND = 0x4202
 CMD_SET_UNIT_CONFIG = 0x4102
 CMD_QUERY_QUICK_FOOD = 0x4443
+CMD_QUERY_PRESETS = CMD_QUERY_QUICK_FOOD
 CMD_SET_FOOD_CONTEXT = 0x4444
 CMD_QUERY_OFFLINE_HISTORY = 0x4446
 CMD_QUERY_LANGUAGE = 0x4448
@@ -552,6 +553,83 @@ def parse_button_event(payload: bytes) -> ButtonEvent:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ScalePreset:
+    """A built-in or saved quick-food preset stored on the Cosori scale (0x4443)."""
+
+    slot_id: int
+    name: str
+    reference_weight_g: float
+    nutrition: NutritionValues
+
+    def to_per_100g(self) -> dict[str, float]:
+        """Scale preset nutrient values to per-100g equivalents."""
+        ref = self.reference_weight_g if self.reference_weight_g > 0 else 100.0
+        factor = 100.0 / ref
+        sodium_mg = round(self.nutrition.sodium_mg * factor, 1)
+        return {
+            "calories_100g": round(self.nutrition.calories_kcal * factor, 1),
+            "carbs_100g": round(self.nutrition.total_carbs_g * factor, 1),
+            "protein_100g": round(self.nutrition.protein_g * factor, 1),
+            "fat_100g": round(self.nutrition.total_fat_g * factor, 1),
+            "salt_100g": round(sodium_mg / 400.0, 2),
+            "sodium_mg_100g": sodium_mg,
+            "saturated_fat_100g": round(self.nutrition.saturated_fat_g * factor, 1),
+            "trans_fat_100g": round(self.nutrition.trans_fat_g * factor, 1),
+            "fiber_100g": round(self.nutrition.dietary_fiber_g * factor, 1),
+            "sugars_100g": round(self.nutrition.sugars_g * factor, 1),
+            "cholesterol_mg_100g": round(self.nutrition.cholesterol_mg * factor, 1),
+            "iron_mg_100g": round(self.nutrition.iron_mg * factor, 1),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of this preset."""
+        return {
+            "slot_id": self.slot_id,
+            "name": self.name,
+            "reference_weight_g": round(self.reference_weight_g, 1),
+            "per_100g": self.to_per_100g(),
+        }
+
+
+def parse_presets_page(payload: bytes) -> tuple[int, int, list[ScalePreset]]:
+    """Decode a CMD_QUERY_PRESETS (0x4443) response page.
+
+    Wire format verified from live capture:
+      page (u8), total_pages (u8), count (u8), followed by `count` records of:
+        slot_id (u8), name_len (u8), name (UTF-8), ref_weight_tenths (u24 LE),
+        nutrition (11 x u24 LE in tenths = 33 bytes).
+    """
+    if len(payload) < 3:
+        raise CosoriProtocolError(f"0x4443 preset payload too short ({len(payload)} bytes)")
+    page, total_pages, count = payload[0], payload[1], payload[2]
+    pos = 3
+    presets: list[ScalePreset] = []
+    for _ in range(count):
+        if pos + 2 > len(payload):
+            raise CosoriProtocolError("Truncated 0x4443 preset entry header")
+        slot_id = payload[pos]
+        name_len = payload[pos + 1]
+        pos += 2
+        if pos + name_len + 3 + 33 > len(payload):
+            raise CosoriProtocolError("Truncated 0x4443 preset entry body")
+        name = payload[pos : pos + name_len].decode("utf-8", "replace")
+        pos += name_len
+        ref_weight_g = _u24le(payload[pos : pos + 3]) / 10.0
+        pos += 3
+        nutrition = decode_nutrition(payload[pos : pos + 33])
+        pos += 33
+        presets.append(
+            ScalePreset(
+                slot_id=slot_id,
+                name=name,
+                reference_weight_g=ref_weight_g,
+                nutrition=nutrition,
+            )
+        )
+    return page, total_pages, presets
+
+
 # ---------------------------------------------------------------------------
 # Async BLE Client
 # ---------------------------------------------------------------------------
@@ -565,6 +643,7 @@ class CosoriScaleClient:
         mac_address: str | None = None,
         on_tick_confirm: Callable[[float], Any] | None = None,
         on_weight: Callable[[Measurement], Any] | None = None,
+        on_preset_select: Callable[[ScalePreset], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
         keepalive_interval: float = 0.15,
         min_push_interval: float = 0.08,
@@ -575,6 +654,7 @@ class CosoriScaleClient:
 
         self._on_tick_confirm = on_tick_confirm
         self._on_weight = on_weight
+        self._on_preset_select = on_preset_select
         self._on_disconnect = on_disconnect
         self._keepalive_interval = keepalive_interval
         self._min_push_interval = min_push_interval
@@ -587,6 +667,8 @@ class CosoriScaleClient:
         self.latest_unit: str | None = None
         self.last_updated: dt.datetime | None = None
         self.battery_percent: int | None = None
+        self.presets: list[ScalePreset] = []
+        self.active_preset_index: int | None = None
 
         # BLE & session state
         self._client: BleakClient | None = None
@@ -756,6 +838,7 @@ class CosoriScaleClient:
         """Stop background tasks, clear ephemeral keys, and disconnect BLE."""
         self._stop_nutrition_task()
         self._active_profile = None
+        self.active_preset_index = None
 
         client = self._client
         self._ready = False
@@ -808,6 +891,7 @@ class CosoriScaleClient:
             iron_mg_100g=iron_mg_100g,
         )
 
+        self.active_preset_index = None
         self._active_profile = profile
         await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=1.0)
         await self._push_food_context(profile, self.latest_weight_g or 0.0)
@@ -818,6 +902,7 @@ class CosoriScaleClient:
     async def clear_nutrition_profile(self) -> None:
         """Stop live nutrition display updates and exit foreground display mode."""
         self._active_profile = None
+        self.active_preset_index = None
         self._stop_nutrition_task()
         if self.connected:
             try:
@@ -983,6 +1068,29 @@ class CosoriScaleClient:
         except CosoriScaleError:
             _LOGGER.debug("0xA100 battery query failed", exc_info=True)
 
+        # 4. Query built-in / saved scale presets
+        try:
+            await self.query_presets()
+        except CosoriScaleError:
+            _LOGGER.debug("0x4443 preset query failed", exc_info=True)
+
+    async def query_presets(self) -> list[ScalePreset]:
+        """Fetch all pages of built-in/saved quick-food presets from the scale."""
+        all_presets: list[ScalePreset] = []
+        page = 1
+        total_pages = 1
+        while page <= total_pages and page <= 20:
+            resp = await self.request(CMD_QUERY_PRESETS, bytes([page]), timeout=2.0)
+            if not resp:
+                break
+            cur_page, resp_total, items = parse_presets_page(resp)
+            all_presets.extend(items)
+            total_pages = max(resp_total, cur_page)
+            page += 1
+        self.presets = all_presets
+        _LOGGER.info("Loaded %d built-in scale presets", len(all_presets))
+        return all_presets
+
     def _build_outbound_frame(
         self,
         *,
@@ -1099,7 +1207,26 @@ class CosoriScaleClient:
             if self._on_weight is not None:
                 self._dispatch_callback(self._on_weight, meas)
         elif decoded.command == CMD_BUTTON_REPORT:
+            _LOGGER.debug("Button report 0x444A: %s", payload.hex())
             event = parse_button_event(payload)
+            if (event.left or event.right) and self._active_profile is None and self.presets:
+                n = len(self.presets)
+                if event.right:
+                    self.active_preset_index = (
+                        0
+                        if self.active_preset_index is None
+                        else (self.active_preset_index + 1) % n
+                    )
+                elif event.left:
+                    self.active_preset_index = (
+                        n - 1
+                        if self.active_preset_index is None
+                        else (self.active_preset_index - 1) % n
+                    )
+                preset = self.presets[self.active_preset_index]
+                _LOGGER.info("Scale preset selected: [%d] %s", preset.slot_id, preset.name)
+                if self._on_preset_select is not None:
+                    self._dispatch_callback(self._on_preset_select, preset)
             if event.tick:
                 final_weight_g = (
                     self.latest_weight_g if self.latest_weight_g is not None else 0.0
@@ -1109,6 +1236,7 @@ class CosoriScaleClient:
                     self._spawn_bg(self.clear_nutrition_profile())
                 if self._on_tick_confirm is not None:
                     self._dispatch_callback(self._on_tick_confirm, final_weight_g)
+                self.active_preset_index = None
         elif decoded.command == CMD_UNIT_REPORT and len(payload) >= 2:
             code = int.from_bytes(payload[:2], "little")
             # 0xA182 reports unit in wire order matching UNIT_PAYLOADS (swap byte order)
@@ -1116,6 +1244,13 @@ class CosoriScaleClient:
             unit = WEIGHT_UNIT_CODES.get(unit_key) or WEIGHT_UNIT_CODES.get(code)
             if unit is not None:
                 self.latest_unit = unit
+        else:
+            _LOGGER.info(
+                "Unhandled inbound VSV3 frame cmd=0x%04X flags=0x%02X payload=%s",
+                decoded.command,
+                decoded.flags,
+                payload.hex(),
+            )
 
     def _apply_measurement(self, meas: Measurement) -> None:
         self.latest_weight_g = meas.weight_g
@@ -1218,6 +1353,7 @@ class CosoriScaleClient:
             return
         self._stop_nutrition_task()
         self._ready = False
+        self.active_preset_index = None
         self._client = None
         self._write_char = None
         self._k1 = None

@@ -187,6 +187,37 @@ class SparkyFood:
             raw=dict(food),
         )
 
+    @classmethod
+    def from_scale_preset(
+        cls,
+        slot_id: int,
+        name: str,
+        per_100g: dict[str, float],
+    ) -> SparkyFood:
+        """Build a SparkyFood representing a built-in/saved Cosori scale preset."""
+        return cls(
+            source="scale_preset",
+            food_id=None,
+            variant_id=None,
+            name=name,
+            brand=f"Scale Preset #{slot_id}",
+            barcode=None,
+            serving_size=100.0,
+            serving_unit="g",
+            calories=_to_float(per_100g.get("calories_100g")),
+            protein=_to_float(per_100g.get("protein_100g")),
+            carbs=_to_float(per_100g.get("carbs_100g")),
+            fat=_to_float(per_100g.get("fat_100g")),
+            saturated_fat=_to_float(per_100g.get("saturated_fat_100g")),
+            trans_fat=_to_float(per_100g.get("trans_fat_100g")),
+            cholesterol=_to_float(per_100g.get("cholesterol_mg_100g")),
+            sodium=_to_float(per_100g.get("sodium_mg_100g")),
+            dietary_fiber=_to_float(per_100g.get("fiber_100g")),
+            sugars=_to_float(per_100g.get("sugars_100g")),
+            iron=_to_float(per_100g.get("iron_mg_100g")),
+            raw={"slot_id": slot_id, "name": name},
+        )
+
     def serving_grams(self) -> float:
         """Convert this food's serving size/unit into grams (defaults to 100g)."""
         converted = _parse_unit_grams(self.serving_size, self.serving_unit)

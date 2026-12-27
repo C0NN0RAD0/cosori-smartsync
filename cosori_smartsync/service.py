@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 
 from auth import LOGIN_HTML, AuthConfig, AuthManager
 from mqtt_bridge import MqttBridge, MqttConfig
-from scale_client import CosoriScaleClient, CosoriScaleError, Measurement
+from scale_client import CosoriScaleClient, CosoriScaleError, Measurement, ScalePreset
 from scanner import EvdevScanner, ScannerConfig
 from sparky_client import SparkyClient, SparkyError, SparkyFood
 
@@ -293,6 +293,56 @@ class BridgeOrchestrator:
             "top": [f.summary() for f in data.get("top", [])],
         }
 
+    def get_scale_presets(self) -> list[dict[str, Any]]:
+        """Return compact summaries of the presets loaded from the connected scale."""
+        if self.scale is None:
+            return []
+        return [p.summary() for p in (getattr(self.scale, "presets", None) or [])]
+
+    async def select_preset(
+        self,
+        slot_id: int,
+        *,
+        meal_type: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Select a built-in/saved scale preset by slot_id and push it to the scale."""
+        presets = getattr(self.scale, "presets", None) or [] if self.scale is not None else []
+        match = next((p for p in presets if p.slot_id == slot_id), None)
+        if match is None:
+            result = {"status": "not_found", "slot_id": slot_id}
+            self.last_event = result
+            return result
+        food = SparkyFood.from_scale_preset(match.slot_id, match.name, match.to_per_100g())
+        return await self._activate_food(food, meal_type=meal_type, notes=notes)
+
+    def _handle_preset_select(self, preset: ScalePreset) -> None:
+        """Activate a preset selected physically on the scale without clobbering its screen."""
+        food = SparkyFood.from_scale_preset(preset.slot_id, preset.name, preset.to_per_100g())
+        resolved_meal = (
+            infer_meal_type()
+            if self.config.default_meal_type.lower() == "auto"
+            else self.config.default_meal_type
+        )
+        self.active_food = food
+        self.active_meal_type = resolved_meal
+        self.active_notes = None
+        if self.mqtt is not None:
+            self.mqtt.publish_active_food(food.summary(), meal_type=resolved_meal)
+        self.last_event = {
+            "status": "ok",
+            "pushed_to_scale": False,
+            "source": "scale_preset",
+            "meal_type": resolved_meal,
+            "food": food.summary(),
+        }
+        _LOGGER.info(
+            "Activated physical scale preset [%d] %r for %s",
+            preset.slot_id,
+            preset.name,
+            resolved_meal,
+        )
+
     async def handle_tick_confirm(self, final_weight_g: float) -> dict[str, Any]:
         """Handle physical tick confirmation from the scale with guardrails."""
         food = self.active_food
@@ -397,8 +447,31 @@ class BridgeOrchestrator:
             return result
 
         try:
+            food_to_log = food
+            if food.source == "scale_preset" and food.food_id is None:
+                try:
+                    candidates = await self.sparky.search_foods(food.name, limit=10)
+                    target = food.name.strip().lower()
+                    exact = next(
+                        (
+                            c
+                            for c in candidates
+                            if c.food_id and c.name.strip().lower() == target
+                        ),
+                        None,
+                    )
+                    if exact is not None:
+                        _LOGGER.info(
+                            "Matched scale preset %r to existing SparkyFitness food %s",
+                            food.name,
+                            exact.food_id,
+                        )
+                        food_to_log = exact
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Preset name match search failed (%s); logging directly", err)
+
             entry = await self.sparky.log_entry(
-                food,
+                food_to_log,
                 final_weight_g,
                 meal_type,
                 notes=resolved_note,
@@ -453,6 +526,7 @@ class BridgeOrchestrator:
             "latest_unit": getattr(scale, "latest_unit", None) if scale else None,
             "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
             "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
+            "presets": self.get_scale_presets(),
         }
         active_scaled: dict[str, float] | None = None
         if self.active_food is not None:
@@ -536,6 +610,7 @@ class BridgeOrchestrator:
                         device,
                         mac_address=self.config.cosori_mac,
                         on_weight=self._handle_weight,
+                        on_preset_select=self._handle_preset_select,
                         on_tick_confirm=self.handle_tick_confirm,
                     )
                     new_scale._on_disconnect = self._make_disconnect_handler(new_scale)
@@ -631,6 +706,17 @@ class SelectFoodRequest(BaseModel):
     )
 
 
+class PresetSelectRequest(BaseModel):
+    meal_type: str | None = Field(
+        default=None,
+        description="Optional meal type name (e.g. 'Lunch') or UUID.",
+    )
+    notes: str | None = Field(
+        default=None,
+        description="Optional markdown note attached to the logged SparkyFitness entry.",
+    )
+
+
 class LoginRequest(BaseModel):
     password: str = Field(..., description="Configured WEB_PASSWORD.")
 
@@ -674,7 +760,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.6", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.7", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -762,6 +848,24 @@ def create_app(
             return await orchestrator.get_quick_foods(limit=limit)
         except SparkyError as err:
             raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.get("/presets")
+    async def list_presets() -> dict[str, Any]:
+        return {"presets": orchestrator.get_scale_presets()}
+
+    @app.post("/presets/{slot_id}")
+    async def select_preset(
+        slot_id: int,
+        body: PresetSelectRequest | None = None,
+    ) -> dict[str, Any]:
+        result = await orchestrator.select_preset(
+            slot_id,
+            meal_type=body.meal_type if body else None,
+            notes=body.notes if body else None,
+        )
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
 
     @app.get("/foods/search")
     async def search_foods(

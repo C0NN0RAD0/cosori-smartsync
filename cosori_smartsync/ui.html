@@ -231,6 +231,7 @@
         <div class="tabs">
           <button type="button" class="tab-btn active" data-tab="recent">Recent</button>
           <button type="button" class="tab-btn" data-tab="top">Top</button>
+          <button type="button" class="tab-btn" data-tab="scale">Scale</button>
           <button id="refreshQuickBtn" class="btn-ghost" type="button">↻</button>
         </div>
       </div>
@@ -242,7 +243,7 @@
     const state = {
       meal: "",
       quickTab: "recent",
-      quickData: { recent: [], top: [] },
+      quickData: { recent: [], top: [], scale: [] },
       lastEventKey: null,
       searchTimer: null,
       toastTimer: null,
@@ -276,12 +277,13 @@
       container.innerHTML = items.map((f) => {
         const p = f.per_100g || {};
         const sub = [
-          f.brand,
+          f.brand || (f.slot_id != null ? `Preset #${f.slot_id}` : ""),
           `${fmt(p.carbs_100g)}c · ${fmt(p.protein_100g)}p · ${fmt(p.fat_100g)}f / 100g`,
         ].filter(Boolean).join(" — ");
         return `
           <button type="button" class="food-item" data-id="${escapeHtml(f.food_id || "")}"
-                  data-barcode="${escapeHtml(f.barcode || "")}">
+                  data-barcode="${escapeHtml(f.barcode || "")}"
+                  data-slot="${f.slot_id != null ? escapeHtml(f.slot_id) : ""}">
             <div>
               <div class="fn">${escapeHtml(f.name)}</div>
               <div class="fb">${escapeHtml(sub)}</div>
@@ -295,7 +297,9 @@
         btn.addEventListener("click", () => {
           const id = btn.dataset.id;
           const barcode = btn.dataset.barcode;
+          const slot = btn.dataset.slot;
           if (id) selectFood(id);
+          else if (slot !== "") selectPreset(Number(slot));
           else if (barcode) scanBarcode(barcode);
         });
       });
@@ -360,6 +364,21 @@
       }
     }
 
+    async function selectPreset(slotId) {
+      try {
+        const res = await apiJson(`presets/${encodeURIComponent(slotId)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(optionalBodyFields()),
+        });
+        const where = res.pushed_to_scale ? "pushed to scale" : "queued for scale";
+        showToast(`${res.food.name} (preset #${slotId}) — ${where}`, "ok");
+        pollStatus();
+      } catch (err) {
+        showToast(`Preset failed: ${err.message}`, "err");
+      }
+    }
+
     async function runSearch(q) {
       const clean = q.trim();
       if (!clean || isBarcode(clean)) {
@@ -378,7 +397,8 @@
     async function loadQuickFoods() {
       try {
         const data = await apiJson("foods/quick?limit=10");
-        state.quickData = { recent: data.recent || [], top: data.top || [] };
+        state.quickData.recent = data.recent || [];
+        state.quickData.top = data.top || [];
         renderQuickTab();
       } catch (err) {
         $("quickList").innerHTML = `<div class="empty">Could not load quick foods (${escapeHtml(err.message)})</div>`;
@@ -399,6 +419,14 @@
         $("scaleDot").className = sc.connected ? "dot on" : "dot";
         const bat = sc.battery_percent != null ? ` • ${sc.battery_percent}%` : "";
         $("scaleLabel").textContent = sc.connected ? `Connected${bat}` : "Waiting for scale…";
+        if (Array.isArray(sc.presets)) {
+          const prev = JSON.stringify(state.quickData.scale);
+          const next = JSON.stringify(sc.presets);
+          if (prev !== next) {
+            state.quickData.scale = sc.presets;
+            if (state.quickTab === "scale") renderQuickTab();
+          }
+        }
 
         const w = sc.latest_weight_g;
         $("weightVal").textContent = w != null ? fmt(w, 1) : "—";
