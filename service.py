@@ -28,7 +28,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from scale_client import CosoriScaleClient
+from mqtt_bridge import MqttBridge, MqttConfig
+from scale_client import CosoriScaleClient, Measurement
 from sparky_client import SparkyClient, SparkyError, SparkyFood
 
 _LOGGER = logging.getLogger(__name__)
@@ -111,12 +112,20 @@ class BridgeOrchestrator:
         config: BridgeConfig,
         *,
         scale: CosoriScaleClient | Any | None = None,
+        mqtt: MqttBridge | None = None,
         auto_connect: bool = True,
     ) -> None:
         self.sparky = sparky
         self.config = config
         self.scale: Any | None = scale
+        self.mqtt = mqtt
         self._auto_connect = auto_connect
+
+        if self.mqtt is not None:
+            self.mqtt.set_handlers(
+                on_scan=self.handle_barcode,
+                on_clear=self.clear_active_food,
+            )
 
         self.active_food: SparkyFood | None = None
         self.active_meal_type: str | None = None
@@ -138,6 +147,8 @@ class BridgeOrchestrator:
         )
         if self._auto_connect:
             self._tasks.append(asyncio.create_task(self._scale_connection_loop()))
+        if self.mqtt is not None and self.mqtt.config.enabled:
+            await self.mqtt.start()
         if self.config.enable_stdin and sys.stdin is not None and not sys.stdin.closed:
             self._tasks.append(asyncio.create_task(self._stdin_loop()))
 
@@ -156,6 +167,9 @@ class BridgeOrchestrator:
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("Error disconnecting scale on shutdown", exc_info=True)
 
+        if self.mqtt is not None:
+            await self.mqtt.stop()
+
         await self.sparky.close()
 
     async def _activate_food(
@@ -172,6 +186,9 @@ class BridgeOrchestrator:
         self.active_food = food
         self.active_meal_type = resolved_meal
         self.active_notes = notes
+
+        if self.mqtt is not None:
+            self.mqtt.publish_active_food(food.summary(), meal_type=resolved_meal)
 
         pushed = False
         if self.scale is not None and self.scale.connected:
@@ -348,6 +365,9 @@ class BridgeOrchestrator:
                 "would_post": payload,
             }
             self.last_event = result
+            if self.mqtt is not None:
+                self.mqtt.publish_last_logged(result)
+                self.mqtt.publish_active_food(None)
             _LOGGER.info(
                 "[DRY RUN] Would log %.1fg of %r to %s: %s",
                 final_weight_g,
@@ -387,6 +407,9 @@ class BridgeOrchestrator:
             "entry": entry,
         }
         self.last_event = result
+        if self.mqtt is not None:
+            self.mqtt.publish_last_logged(result)
+            self.mqtt.publish_active_food(None)
         _LOGGER.info("Logged %.1fg of %r to %s", final_weight_g, food.name, meal_type)
         return result
 
@@ -395,6 +418,8 @@ class BridgeOrchestrator:
         self.active_food = None
         self.active_meal_type = None
         self.active_notes = None
+        if self.mqtt is not None:
+            self.mqtt.publish_active_food(None)
         if self.scale is not None and self.scale.connected:
             await self.scale.clear_nutrition_profile()
 
@@ -427,6 +452,10 @@ class BridgeOrchestrator:
         return {
             "dry_run": self.config.dry_run,
             "scale": scale_info,
+            "mqtt": {
+                "enabled": bool(self.mqtt and self.mqtt.config.enabled),
+                "connected": bool(self.mqtt and self.mqtt.connected),
+            },
             "active_food": self.active_food.summary() if self.active_food else None,
             "active_scaled": active_scaled,
             "active_meal_type": self.active_meal_type,
@@ -436,12 +465,18 @@ class BridgeOrchestrator:
     # ------------------------------------------------------------------
     # Background Loops
     # ------------------------------------------------------------------
+    def _handle_weight(self, meas: Measurement) -> None:
+        if self.mqtt is not None:
+            self.mqtt.publish_weight(meas.weight_g, meas.unit, meas.stable)
+
     async def _push_food_to_scale(self, food: SparkyFood) -> None:
         macros = food.to_per_100g()
         await self.scale.send_nutrition_profile(name=food.name, **macros)
 
     def _on_scale_disconnect(self) -> None:
         _LOGGER.info("Cosori scale disconnected; waiting to reconnect")
+        if self.mqtt is not None:
+            self.mqtt.publish_scale_connected(False)
         self._disconnect_event.set()
 
     async def _scale_connection_loop(self) -> None:
@@ -458,12 +493,17 @@ class BridgeOrchestrator:
                     self.scale = CosoriScaleClient(
                         device,
                         mac_address=self.config.cosori_mac,
+                        on_weight=self._handle_weight,
                         on_tick_confirm=self.handle_tick_confirm,
                         on_disconnect=self._on_scale_disconnect,
                     )
                     self._disconnect_event.clear()
                     await self.scale.connect(timeout=10.0)
                     _LOGGER.info("Connected to Cosori scale")
+                    if self.mqtt is not None:
+                        self.mqtt.publish_scale_connected(True)
+                        if self.scale.battery_percent is not None:
+                            self.mqtt.publish_battery(self.scale.battery_percent)
                     if self.active_food is not None:
                         await self._push_food_to_scale(self.active_food)
 
@@ -547,7 +587,9 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
             verify_ssl=config.sparky_verify_ssl,
             barcode_provider_id=config.sparky_barcode_provider_id,
         )
-        orchestrator = BridgeOrchestrator(sparky, config)
+        mqtt_cfg = MqttConfig.from_env()
+        mqtt = MqttBridge(mqtt_cfg) if mqtt_cfg.enabled else None
+        orchestrator = BridgeOrchestrator(sparky, config, mqtt=mqtt)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
