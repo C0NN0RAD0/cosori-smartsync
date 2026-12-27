@@ -1,87 +1,63 @@
 # Cosori SmartSync
 
-A lightweight, modular Python bridge that connects a **Cosori Smart Nutrition Scale** (`CNS-R002S-S` / VeSync VSV3 BLE protocol) directly to a self-hosted **SparkyFitness** instance — keeping the scale's full two-way experience (live kcal, carbs, protein, fat, and salt on the screen + physical **tick** button confirmation to log entries) without needing the VeSync cloud app.
+[![Home Assistant App](https://img.shields.io/badge/Home%20Assistant-App%20(Add--on)-41BDF5?logo=homeassistant&logoColor=white)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FC0NN0RAD0%2Fcosori-smartsync)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](docker-compose.yml)
+[![SparkyFitness](https://img.shields.io/badge/SparkyFitness-REST%20API-22C55E)](#http-api)
+[![BLE VSV3](https://img.shields.io/badge/BLE-VeSync%20VSV3-0EA5E9)](#protocol-notes-vesync-vsv3)
 
-## Architecture
+A lightweight, modular Python BLE-to-REST bridge that connects a **Cosori Smart Nutrition Scale** (`CNS-R002S-S` / VeSync VSV3 protocol) directly to a self-hosted **SparkyFitness** instance — keeping the scale's full native two-way experience (**live kcal, carbs, protein, fat, and salt on the scale display + physical tick button confirmation**) without the VeSync cloud app or modifying SparkyFitness.
 
-| File | Responsibility |
-| --- | --- |
-| `cosori_smartsync/scale_client.py` | Pure `bleak` + `cryptography` async VSV3 BLE client (framing, checksum, 16-bit DH + AES-128-CBC handshake, live weight stream, nutrition display push, tick callback). Accepts a MAC string or Bleak `BLEDevice`. |
-| `cosori_smartsync/sparky_client.py` | Pure `httpx` async REST client for SparkyFitness (`x-api-key` auth, barcode lookup, search/recent/top foods, auto-caching external foods via `POST /api/foods`, unit-matched `POST /api/food-entries` with optional `notes`). |
-| `cosori_smartsync/mqtt_bridge.py` | Optional async MQTT bridge (`aiomqtt`) with **Home Assistant MQTT Auto-Discovery** and remote `scan`/`clear` command topics. Disabled when `MQTT_HOST` is unset. |
-| `cosori_smartsync/scanner.py` | Optional Linux `evdev` HID barcode scanner listener for headless USB / 2.4GHz / Bluetooth scanners in keyboard wedge mode. |
-| `cosori_smartsync/service.py` | Thin FastAPI orchestrator tying BLE, SparkyFitness, MQTT, `evdev`/`stdin` barcode inputs, and guardrails (`DRY_RUN`, min weight, stale reading check, tick debounce) together. |
-| `cosori_smartsync/run.py` | Unified container entrypoint: loads `/data/options.json` + Supervisor MQTT credentials in Home Assistant OS, or `.env`/env vars in standalone Docker. |
-| `cosori_smartsync/ui.html` | Single-file, zero-CDN mobile-first kitchen web UI served at `GET /` (uses relative URLs for Home Assistant Ingress compatibility). |
-| `cosori_smartsync/config.yaml` / `Dockerfile` | Home Assistant App (Add-on) manifest and multi-arch container image (shared with `docker-compose.yml`). |
-| `service.py` | Thin root launcher shim forwarding to `cosori_smartsync/service.py` for local development. |
-| `test_hardware.py` | Standalone CLI to verify connecting, pushing macros, and catching the tick button on real hardware. |
-| `docker-compose.yml` | Standalone Linux / Raspberry Pi / LXC Docker Compose deployment. |
-| `systemd/cosori-smartsync.service` | Bare-metal Linux / LXC `systemd` service template. |
+## How It Works
 
-## Quick Start
-
-### 1. Install dependencies
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+```mermaid
+flowchart LR
+    Input["Barcode Scanner / Web UI / iOS Shortcut / HA MQTT"] --> Bridge["Cosori SmartSync Bridge"]
+    Bridge -->|"Lookup & auto-cache"| Sparky["SparkyFitness API"]
+    Sparky -->|"Per-100g macros"| Bridge
+    Bridge -->|"Live BLE VSV3 push"| Scale["Cosori Scale Display"]
+    Scale -->|"Physical TICK press (final g)"| Bridge
+    Bridge -->|"POST /api/food-entries"| Sparky
+    Bridge -->|"State & entities"| HA["Home Assistant (MQTT)"]
 ```
 
-### 2. Configure `.env`
-```bash
-cp .env.example .env
-```
-Edit `.env` with:
-- `SPARKY_URL` — Your SparkyFitness base URL (e.g. `https://sparky.example.com`)
-- `SPARKY_TOKEN` — API key generated in SparkyFitness (`POST /api/identity/user/generate-api-key` or Settings → API Keys)
-- `COSORI_MAC` — Your scale's real 6-byte Bluetooth MAC address (**required on macOS**, where CoreBluetooth hides real MACs behind UUIDs; optional on Linux)
-- `DRY_RUN=true` for your first test, then switch to `DRY_RUN=false`
+## Key Features
 
-> **How to find your scale's MAC address:** On Linux/Android run `bluetoothctl scan on` or check **nRF Connect**. On macOS you can inspect it with PacketLogger or nRF Connect on your phone.
+- **Full Two-Way Native Scale UX** — Streams live calories, carbs, protein, fat, and salt directly onto the Cosori screen (matching VeSync's cadence and 20-byte chunking for rock-solid display updates) and logs the final stabilized weight when you press the physical **tick (✓)** button.
+- **SparkyFitness-First Lookup & Auto-Cache** — Queries your own SparkyFitness instance (`x-api-key`) so it uses your local DB first and falls back to your configured external providers (e.g. OpenFoodFacts), auto-saving new foods via `POST /api/foods` and matching serving units.
+- **Non-Barcode Foods & Mobile Kitchen UI** — Zero-CDN dark-mode web UI served at `/` (and as a Home Assistant sidebar Ingress panel) with live weight readout, **Recent / Top** foods, instant search, meal-type override, and entry notes.
+- **Multiple Input Methods** — Web UI, USB / 2.4GHz / Bluetooth HID barcode scanners (`evdev` on headless Linux or `stdin` in a terminal), iOS Shortcuts (`POST /scan`), and Home Assistant MQTT (`command/scan`, `command/select`, `command/clear`).
+- **Home Assistant Native App + MQTT Auto-Discovery** — One-click repository install with BlueZ `host_dbus`, Ingress, automatic Supervisor Mosquitto discovery, and 7 auto-discovered entities (sensors + `Scan Barcode` text input + `Clear Food` button).
+- **Flexible Security & Guardrails** — Optional password login (`WEB_PASSWORD`), IP/CIDR/hostname bypass (`AUTH_BYPASS_HOSTS`), allowlist-only mode (`AUTH_BYPASS_HOSTS_ONLY=true`), `DRY_RUN=true` default, minimum weight check, stale-reading rejection, and tick debouncing.
 
-### 3. Verify hardware (optional)
-```bash
-.venv/bin/python test_hardware.py
-```
-Turn on the scale, confirm `"Test Food"` updates live on the screen when you place a weight on it, and press the physical **tick** button.
+---
 
-### 4. Run the bridge service
-```bash
-.venv/bin/python service.py
-```
-- **Web UI (Mac):** `http://localhost:8000`
-- **Web UI (iPhone on same Wi-Fi):** `http://<your-ip>:8000` (*Share → Add to Home Screen* for app mode)
-- **Terminal / USB HID scanner:** Just scan or type a barcode and press Enter directly in the running terminal.
+## Installation & Deployment
 
-## HTTP API
+### Option 1: Home Assistant App (Add-on) — Recommended for HAOS
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/` | Mobile-first kitchen web UI |
-| `GET` | `/status` | Live scale state, active food, scaled macros, `dry_run`, MQTT status, and `last_event` |
-| `POST` | `/scan` | `{"barcode": "7394376616037", "meal_type": "Lunch", "notes": "..."}` (`meal_type` and `notes` optional) |
-| `GET` | `/foods/quick?limit=10` | Recent and top foods from SparkyFitness |
-| `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name (for loose/non-barcode items) |
-| `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food to the scale |
-| `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
+[![Open your Home Assistant instance and show the add app repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FC0NN0RAD0%2Fcosori-smartsync)
 
-## Headless Deployment
-
-### Option A: Home Assistant App (Add-on) — Recommended for HAOS
-
-1. In Home Assistant, go to **Settings → Apps (Add-ons) → Add-on Store → ⋮ → Repositories**.
+Or add manually:
+1. Go to **Settings → Apps (Add-ons) → Add-on Store → ⋮ → Repositories**.
 2. Add:
    ```text
    https://github.com/C0NN0RAD0/cosori-smartsync
    ```
-3. Install **Cosori SmartSync**, set `sparky_url` and `sparky_token` in **Configuration** (keep `dry_run: true` for your first test), and start the app.
-4. Click **Cosori Scale** in the sidebar (Ingress). If Mosquitto is installed, MQTT auto-discovery configures itself automatically via Home Assistant Supervisor.
+3. Install **Cosori SmartSync**.
+4. Open **Configuration** and fill in `sparky_url` and `sparky_token` (keep `dry_run: true` for your first test).
+5. Start the app and open **Cosori Scale** from your Home Assistant sidebar (Ingress).
 
-> On Linux / Home Assistant OS, `cosori_mac` can usually be left blank because BlueZ provides the real Bluetooth MAC address automatically.
+> **Good to know on Home Assistant OS:**
+> - Leave `cosori_address` and `cosori_mac` **blank** — BlueZ auto-discovers the scale and reads its real MAC address automatically (no packet sniffing needed).
+> - If the official **Mosquitto broker** add-on is installed, MQTT auto-discovers automatically via Supervisor.
+> - Advanced options (`web_password`, `auth_bypass_hosts`, `auth_bypass_hosts_only`, `scanner_device`, `cosori_address`, custom `mqtt_*`, guardrails, `log_level`) are tucked under **"Show unused optional configuration options"** on the Configuration tab.
 
-### Option B: Standalone Docker Compose (Linux / Raspberry Pi / Proxmox LXC)
+### Option 2: Standalone Docker Compose (Linux / Raspberry Pi / Proxmox LXC)
 
 ```bash
+git clone https://github.com/C0NN0RAD0/cosori-smartsync.git
+cd cosori-smartsync
 cp .env.example .env
 # Edit SPARKY_URL, SPARKY_TOKEN, and optionally MQTT_HOST / SCANNER_DEVICE
 docker compose up -d --build
@@ -89,7 +65,7 @@ docker compose up -d --build
 
 The container uses `network_mode: host` and mounts `/var/run/dbus:/var/run/dbus:ro` for BlueZ BLE access.
 
-### Option C: Bare-Metal Linux (`systemd`)
+### Option 3: Bare-Metal Linux (`systemd`)
 
 ```bash
 sudo cp systemd/cosori-smartsync.service /etc/systemd/system/
@@ -98,51 +74,75 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cosori-smartsync
 ```
 
-### USB / 2.4GHz HID Barcode Scanner (`evdev`)
+### Option 4: Local Development / macOS
 
-On headless Linux (Docker, HAOS, Raspberry Pi, LXC), Cosori SmartSync can read barcodes directly from a USB or 2.4GHz/Bluetooth HID scanner without a focused terminal:
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+```
+
+Set `SPARKY_URL`, `SPARKY_TOKEN`, and **`COSORI_MAC`** (required on macOS because CoreBluetooth hides real Bluetooth MAC addresses behind random UUIDs), then test your hardware or run the bridge:
+
+```bash
+# Quick BLE two-way hardware test
+.venv/bin/python test_hardware.py
+
+# Run the full bridge service
+.venv/bin/python service.py
+```
+
+- **Local Web UI:** `http://localhost:8000`
+- **iPhone on same Wi-Fi:** `http://<your-ip>:8000` (*Share → Add to Home Screen*)
+- **Terminal / USB HID scanner:** Type or scan a barcode and press Enter directly in the running terminal.
+
+---
+
+## Ways to Scan & Select Foods
+
+### 1. Mobile Kitchen Web UI
+Open **Cosori Scale** in the Home Assistant sidebar (Ingress) or `http://<host>:8000` directly. Shows live weight & stability badge, active food macros scaled in real time, **Recent / Top** foods, instant name search, barcode entry, meal-type override, and optional entry notes.
+
+### 2. USB / 2.4GHz / Bluetooth HID Barcode Scanner (`evdev`)
+On headless Linux (HAOS, Docker, Raspberry Pi, LXC), Cosori SmartSync reads keyboard-wedge scanners directly without needing a focused terminal:
 
 - **Home Assistant App:** Set `scanner_device: auto` (or `/dev/input/by-id/...`) and `scanner_grab: true`.
-- **Docker Compose:** Uncomment the `/dev/input:/dev/input:ro` volume and `group_add: [input]` lines in `docker-compose.yml`, and set `SCANNER_DEVICE=auto` in `.env`.
-- **Bare-metal Linux:** Set `SCANNER_DEVICE=auto` in `.env` and ensure the service user belongs to the `input` group.
+- **Docker Compose:** Uncomment `/dev/input:/dev/input:ro` and `group_add: [input]` in [docker-compose.yml](docker-compose.yml), and set `SCANNER_DEVICE=auto` in `.env`.
+- **Bare-metal Linux:** Set `SCANNER_DEVICE=auto` in `.env` and add the service user to the `input` group.
 
-## iOS Shortcut Recipe
+### 3. iOS Shortcuts
 
+**Direct to Bridge (`POST /scan`):**
 1. **Scan QR/Barcode**
 2. **Get Contents of URL**
    - URL: `http://<bridge-ip>:8000/scan`
    - Method: `POST`
-   - Headers: `Content-Type: application/json`
+   - Headers: `Content-Type: application/json` *(add `Authorization: Bearer <WEB_PASSWORD>` if password auth is enabled)*
    - Body (JSON): `{"barcode": <Scanned Value>}`
-3. **Show Notification** with `food.name` from the response (or `Get Dictionary Value` → `food` → `name`).
+3. **Show Notification** with `food.name` (`Get Dictionary Value` → `food` → `name`).
 
-## Home Assistant (MQTT Auto-Discovery)
+> Prefer not to expose port `8000`? Have your iOS Shortcut call Home Assistant's Companion app to publish the scanned barcode to `cosori_smartsync/command/scan` (or set the `Scan Barcode` text entity) over MQTT instead.
 
-Set `MQTT_HOST` in `.env` (and credentials if your broker requires them):
-```env
-MQTT_HOST=192.168.1.10
-MQTT_PORT=1883
-MQTT_USERNAME=mqtt_user
-MQTT_PASSWORD=mqtt_pass
-MQTT_PREFIX=cosori_smartsync
-MQTT_DISCOVERY_PREFIX=homeassistant
-```
+### 4. Home Assistant MQTT Integration
 
-Home Assistant automatically discovers a **Cosori Smart Nutrition Scale** device with:
-- `binary_sensor` — **Connected** (`ON`/`OFF`)
-- `sensor` — **Weight** (`g`, attributes: `unit`, `stable`)
-- `sensor` — **Battery** (`%`)
-- `sensor` — **Active Food** (food name, attributes: `meal_type`, `brand`, `source`, `per_100g`)
-- `sensor` — **Last Logged** (e.g. `28.0g Oat Drink`, attributes: `status`, `food`, `weight_g`, `meal_type`, `timestamp`)
-- `text` — **Scan Barcode** (submit a barcode straight from HA dashboards or `text.set_value`)
-- `button` — **Clear Food** (one-tap clear on the device page / dashboard)
+Automatically enabled on HAOS when Mosquitto is installed (or set `MQTT_HOST` in `.env`). Home Assistant discovers a **Cosori Smart Nutrition Scale** device with **7 entities**:
 
-### MQTT Command Topics
-- `cosori_smartsync/command/scan` — plain barcode text (`7394376616037`, surrounding quotes stripped automatically) or JSON (`{"barcode": "...", "meal_type": "Lunch", "notes": "..."}`)
+| Entity | Type | Details |
+| --- | --- | --- |
+| **Connected** | `binary_sensor` | `ON` / `OFF` (stays `OFF` until VSV3 handshake completes) |
+| **Weight** | `sensor` | Live grams (`g`), attributes: `unit`, `stable` |
+| **Battery** | `sensor` | Scale battery `%` (diagnostic) |
+| **Active Food** | `sensor` | Food name, attributes: `meal_type`, `brand`, `source`, `barcode`, `per_100g` |
+| **Last Logged** | `sensor` | e.g. `28.0g Oat Drink`, attributes: `status`, `food`, `weight_g`, `meal_type`, `timestamp` |
+| **Scan Barcode** | `text` | Submit a barcode from any HA dashboard or `text.set_value` |
+| **Clear Food** | `button` | One-tap clear of the active food on the scale |
+
+**MQTT Command Topics** *(surrounding quotes from HA's UI are stripped automatically):*
+- `cosori_smartsync/command/scan` — plain barcode (`7394376616037`) or JSON (`{"barcode": "...", "meal_type": "Lunch", "notes": "..."}`)
 - `cosori_smartsync/command/select` — SparkyFitness `food_id` or JSON (`{"food_id": "...", "meal_type": "Dinner", "notes": "..."}`)
 - `cosori_smartsync/command/clear` — clears active food on the scale
 
-### Example HA Announcement Automation
+**Example HA Announcement Automation:**
 ```yaml
 alias: Announce logged scale food
 trigger:
@@ -157,38 +157,118 @@ action:
       message: "Logged {{ states('sensor.cosori_smart_nutrition_scale_last_logged') }}"
 ```
 
-## Environment Variables
+---
 
+## Security & Access Control
+
+Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) is **always bypassed automatically** so you are never prompted twice inside Home Assistant (spoofed `X-Ingress-Path` headers from other IPs are rejected).
+
+| Mode | Settings | Unlisted Client Behavior |
+| --- | --- | --- |
+| **Open (Default)** | `WEB_PASSWORD=""`, `AUTH_BYPASS_HOSTS_ONLY=false` | Allowed directly (no prompt) |
+| **Password + Optional Bypass** | `WEB_PASSWORD="..."`, optional `AUTH_BYPASS_HOSTS` | Dark-mode login screen (30-day signed `HttpOnly` cookie) on `GET /`; `401` on API. Supports `Authorization: Bearer`, `X-API-Key`, and HTTP Basic Auth. |
+| **Allowlist-Only (No Password Needed)** | `AUTH_BYPASS_HOSTS_ONLY=true`, `AUTH_BYPASS_HOSTS="..."` | **`403 Forbidden`** with an empty body on `GET /` (nothing rendered, even with spoofed headers or passwords). Leave `AUTH_BYPASS_HOSTS` blank to restrict strictly to HA Ingress. |
+
+`AUTH_BYPASS_HOSTS` accepts comma/whitespace-separated IPs, CIDRs (e.g. `192.168.1.0/24`), or hostnames (DNS-cached for 60s; fails closed on lookup errors).
+
+---
+
+## HTTP API
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/` | Mobile-first kitchen web UI (or dark-mode login page when `WEB_PASSWORD` is set) |
+| `GET` | `/status` | Live scale state, active food, scaled macros, `dry_run`, MQTT, scanner, auth, and `last_event` |
+| `POST` | `/scan` | `{"barcode": "7394376616037", "meal_type": "Lunch", "notes": "..."}` (`meal_type` and `notes` optional) |
+| `GET` | `/foods/quick?limit=10` | Recent and top foods from SparkyFitness |
+| `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name |
+| `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food |
+| `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
+| `POST` | `/auth/login` | `{"password": "..."}` — issue a signed 30-day `HttpOnly` session cookie |
+| `POST` | `/auth/logout` | Clear the session cookie |
+
+---
+
+## Configuration (Environment Variables)
+
+All settings work via `.env` / environment variables in standalone mode, and map cleanly to Home Assistant app options in [config.yaml](cosori_smartsync/config.yaml).
+
+### SparkyFitness
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SPARKY_URL` | *(required)* | SparkyFitness base URL (with or without `/api`) |
 | `SPARKY_TOKEN` | *(required)* | SparkyFitness API key (`x-api-key`) |
 | `SPARKY_VERIFY_SSL` | `true` | Set `false` for self-signed LAN certs |
 | `SPARKY_BARCODE_PROVIDER_ID` | *(unset)* | Optional UUID of a specific barcode provider |
-| `COSORI_ADDRESS` | *(auto-scan)* | Optional BLE address / macOS UUID to pin |
-| `COSORI_MAC` | *(unset)* | Real 6-byte MAC address (**required on macOS**) |
-| `DRY_RUN` | `true` | When `true`, logs what would be posted without writing to SparkyFitness |
+
+### Scale BLE & Guardrails
+| Variable | Default | Description |
+| --- | --- | --- |
+| `COSORI_ADDRESS` | *(auto-scan)* | Optional BLE address / macOS UUID to pin one of multiple scales |
+| `COSORI_MAC` | *(unset)* | Real 6-byte MAC override (**required on macOS only**; auto-read on Linux/HAOS) |
+| `DRY_RUN` | `true` | Log what would be posted without writing to SparkyFitness |
 | `DEFAULT_MEAL_TYPE` | `auto` | `auto` (time-of-day) or fixed name (`Breakfast`, `Lunch`, `Dinner`, `Snacks`) |
 | `ENTRY_NOTE` | `Logged via Cosori Smart Scale` | Default note attached to entries (set empty to omit) |
 | `MIN_WEIGHT_G` | `1.0` | Reject tick confirmations below this weight |
 | `STALE_READING_SECONDS` | `10.0` | Reject tick confirmations older than this |
 | `TICK_DEBOUNCE_SECONDS` | `2.0` | Ignore rapid repeat ticks inside this window |
 | `RECONNECT_DELAY_SECONDS` | `3.0` | Retry delay after BLE errors |
-| `ENABLE_STDIN` | `true` | Listen for barcodes on terminal `stdin` |
-| `SCANNER_DEVICE` | *(disabled)* | Linux `evdev` HID scanner (`auto` or `/dev/input/...`) |
+
+### Barcode Input, HTTP & Security
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENABLE_STDIN` | `true` | Listen for barcodes on terminal `stdin` (`false` in Docker/HA) |
+| `SCANNER_DEVICE` | *(disabled)* | Linux `evdev` HID scanner (`auto` or `/dev/input/by-id/...`) |
 | `SCANNER_GRAB` | `true` | Exclusively grab the `evdev` scanner device |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | HTTP bind address and port |
-| `WEB_PASSWORD` | *(disabled)* | Optional password for WebUI & HTTP API (login cookie + Bearer / `X-API-Key` / Basic Auth) |
-| `AUTH_BYPASS_HOSTS` | *(unset)* | Comma-separated IPs, CIDRs (e.g. `192.168.1.0/24`), or hostnames exempt from `WEB_PASSWORD` |
-| `AUTH_BYPASS_HOSTS_ONLY` | `false` | When `true`, returns `403 Forbidden` (no UI rendered) to any client outside `AUTH_BYPASS_HOSTS` / HA Ingress |
-| `MQTT_HOST` | *(disabled)* | MQTT broker hostname to enable HA auto-discovery |
+| `LOG_LEVEL` | `INFO` | Set `DEBUG` for BLE diagnostics and `GET /status` access logs |
+| `WEB_PASSWORD` | *(disabled)* | Optional password for WebUI & HTTP API |
+| `AUTH_BYPASS_HOSTS` | *(unset)* | Comma-separated IPs, CIDRs, or hostnames exempt from auth |
+| `AUTH_BYPASS_HOSTS_ONLY` | `false` | Return `403 Forbidden` (no UI) to clients outside `AUTH_BYPASS_HOSTS` / HA Ingress |
+
+### MQTT / Home Assistant Discovery
+| Variable | Default | Description |
+| --- | --- | --- |
+| `MQTT_HOST` | *(disabled)* | MQTT broker hostname (auto-discovered via Supervisor in HAOS) |
 | `MQTT_PORT` | `1883` | MQTT broker port |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | *(unset)* | Optional MQTT credentials |
 | `MQTT_PREFIX` | `cosori_smartsync` | Base MQTT topic prefix |
 | `MQTT_DISCOVERY_PREFIX` | `homeassistant` | HA MQTT discovery prefix |
 | `MQTT_WEIGHT_THROTTLE_SECONDS` | `0.5` | Throttle interval for unsettled live weight updates |
 
+---
+
+## Architecture
+
+| File | Responsibility |
+| --- | --- |
+| `cosori_smartsync/scale_client.py` | Pure `bleak` + `cryptography` async VSV3 BLE client (framing, checksum, DH + AES-128-CBC handshake, readiness guard, 20B-chunked `0x4444` streaming, tick callback). Accepts a MAC string or Bleak `BLEDevice`. |
+| `cosori_smartsync/sparky_client.py` | Pure `httpx` async REST client for SparkyFitness (`x-api-key`, barcode lookup, search/recent/top foods, auto-caching via `POST /api/foods`, unit-matched `POST /api/food-entries`). |
+| `cosori_smartsync/mqtt_bridge.py` | Optional async MQTT bridge (`aiomqtt`) with HA auto-discovery (7 entities), smart weight throttling, quote stripping, and `command/scan`/`select`/`clear`. |
+| `cosori_smartsync/scanner.py` | Optional Linux `evdev` HID barcode scanner listener (`auto` discovery + keycode decoder). |
+| `cosori_smartsync/auth.py` | Optional password auth (HMAC `HttpOnly` cookie, Bearer, `X-API-Key`, Basic), spoof-proof HA Ingress bypass, IP/CIDR/DNS bypass, and `AUTH_BYPASS_HOSTS_ONLY` mode. |
+| `cosori_smartsync/service.py` | Thin FastAPI orchestrator tying BLE, SparkyFitness, MQTT, `evdev`/`stdin` inputs, auth middleware, and guardrails together. |
+| `cosori_smartsync/run.py` | Unified container entrypoint: loads `/data/options.json` + Supervisor MQTT credentials in HAOS, or `.env` in standalone Docker. |
+| `cosori_smartsync/ui.html` | Single-file, zero-CDN mobile-first kitchen web UI using relative URLs for HA Ingress compatibility. |
+| `cosori_smartsync/config.yaml` / `Dockerfile` | Home Assistant App manifest and multi-arch (`amd64`, `aarch64`, `armv7`) image shared with `docker-compose.yml`. |
+| `cosori_smartsync/translations/en.yaml` | Human-readable option labels and descriptions for the Home Assistant UI. |
+| `service.py` / `test_hardware.py` | Root launcher shim and standalone BLE hardware verification CLI. |
+| `docker-compose.yml` / `systemd/` | Standalone Linux Docker Compose and bare-metal `systemd` templates. |
+
+---
+
+## Troubleshooting
+
+- **Can't see optional settings in Home Assistant (`web_password`, `auth_bypass_hosts_only`, `scanner_device`, `cosori_address`):** Toggle **"Show unused optional configuration options"** at the bottom of the app's **Configuration** tab.
+- **How to find your scale's MAC address (for macOS or pinning multiple scales):** Check the app's **Log** tab after turning on the scale for `VSV3 handshake complete for XX:XX:XX:XX:XX:XX`, or check **Settings → Devices & Services → Bluetooth → Advertisement Monitor** in HA (or **nRF Connect** on Android).
+- **Scale shows connected, but nothing is logged in SparkyFitness:** Check that `DRY_RUN=false` (`dry_run: false` in HA).
+- **Self-signed HTTPS error talking to SparkyFitness:** Set `SPARKY_VERIFY_SSL=false` (`sparky_verify_ssl: false` in HA).
+- **Need verbose BLE or `/status` request logs:** Set `LOG_LEVEL=DEBUG` (`log_level: DEBUG` in HA).
+
+---
+
 ## Protocol Notes (VeSync VSV3)
+
 - Custom GATT service `0xFFF0` (`0xFFF1` Notify, `0xFFF2` Write) with `0xA5` outer framing and additive complement checksum (`sum(frame) & 0xFF == 0xFF`).
 - Handshake: `0x4201` (16-bit Diffie-Hellman key exchange → `K1 = SHA256(str(shared) + "," + reversed_mac)[:16]`), followed by `0x4202` (AES-128-CBC/PKCS7 session IV bind).
-- Telemetry & control: `0xA187` (live weight/unit/stable), `0x444C` (foreground display mode), `0x4444` (20-char name + 11 × `uint24 LE` nutrients in tenths, sodium in mg), `0x444A` (physical `SET`/tick, `LEFT`, `RIGHT` buttons).
+- Telemetry & control: `0xA187` (live weight/unit/stable), `0x444C` (foreground display mode), `0x4444` (UTF-8 name capped to 20 bytes + 11 × `uint24 LE` nutrients in tenths, sodium in mg, streamed at ~6.6 Hz in 20-byte chunks), `0x444A` (physical `SET`/tick, `LEFT`, `RIGHT` buttons).
