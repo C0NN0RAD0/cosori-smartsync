@@ -625,7 +625,7 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.1", lifespan=lifespan)
     app.state.orchestrator = orchestrator
 
     @app.get("/", response_class=HTMLResponse)
