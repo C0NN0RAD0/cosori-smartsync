@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.1
+- Replaced the required `profiles` list schema in `config.yaml` with optional `profiles_json: str?` to fix Home Assistant Supervisor's `Missing option 'profiles' in root` error when upgrading existing installations (keeps hidden under *Show unused optional configuration options* too).
+
 ## 0.3.0
 - Added **Family / Multi-User Profiles** (`profiles.py`): configure multiple SparkyFitness users (separate API keys kept strictly server-side via `PROFILES_JSON` / `PROFILES_FILE` or HA `profiles`), switch via WebUI pills, Home Assistant MQTT `select` entity (**Active Profile**), or scanning a printable **Code 128B profile sticker** (`GET /profiles/cards`, `PROFILE:<id>`), with optional `PROFILE_AUTO_REVERT_MINUTES` idle revert.
 - Added **Scale Hardware Controls** decoded from live captures:

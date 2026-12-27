@@ -1,6 +1,6 @@
 name: "Cosori SmartSync"
 description: "Two-way BLE bridge between the Cosori Smart Nutrition Scale and SparkyFitness"
-version: "0.3.0"
+version: "0.3.1"
 # Uncomment once GHCR packages are marked Public for instant prebuilt HA app updates:
 # image: "ghcr.io/c0nn0rad0/{arch}-addon-cosori_smartsync"
 slug: "cosori_smartsync"
@@ -33,7 +33,6 @@ options:
   default_meal_type: "auto"
   entry_note: "Logged via Cosori Smart Scale"
   mqtt_enabled: true
-  profiles: []
 schema:
   sparky_url: url
   sparky_token: password
@@ -61,13 +60,7 @@ schema:
   scale_standby_seconds: int(30,1800)?
   profile_auto_revert_minutes: int(0,1440)?
   auto_sync_offline_history: bool?
-  profiles:
-    - name: str
-      sparky_token: password
-      sparky_url: url?
-      default_meal_type: list(auto|Breakfast|Lunch|Dinner|Snacks)?
-      entry_note: str?
-      code: str?
+  profiles_json: str?
   web_password: password?
   auth_bypass_hosts: str?
   auth_bypass_hosts_only: bool?

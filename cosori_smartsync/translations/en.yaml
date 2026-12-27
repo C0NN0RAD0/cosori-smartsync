@@ -77,9 +77,9 @@ configuration:
   auto_sync_offline_history:
     name: Auto-Sync Offline History
     description: Automatically log new preset weighings recorded while the scale was disconnected (existing history stays in the History tab for manual review on first run).
-  profiles:
-    name: Household User Profiles
-    description: Optional list of family members (name + SparkyFitness API key). Scan their printable Code 128 card (PROFILE:<id>) or tap their pill in the WebUI to switch accounts. API keys never leave the server.
+  profiles_json:
+    name: Household User Profiles (JSON, Optional)
+    description: Optional JSON array of family members (e.g. [{"name":"Alice","sparky_token":"..."}]). Scan their printable Code 128 card (PROFILE:<id>) or tap their pill in the WebUI to switch accounts. API keys never leave the server.
   web_password:
     name: WebUI & API Password (Optional)
     description: Protect the WebUI and HTTP API with a password (leave blank to disable). Home Assistant Ingress is bypassed automatically.

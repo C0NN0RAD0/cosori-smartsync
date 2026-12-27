@@ -1500,7 +1500,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.3.1", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 

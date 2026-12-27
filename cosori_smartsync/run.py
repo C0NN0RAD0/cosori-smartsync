@@ -37,6 +37,7 @@ _DIRECT_OPTION_MAP: tuple[tuple[str, str], ...] = (
     ("reconnect_delay_seconds", "RECONNECT_DELAY_SECONDS"),
     ("scale_standby_seconds", "SCALE_STANDBY_SECONDS"),
     ("profile_auto_revert_minutes", "PROFILE_AUTO_REVERT_MINUTES"),
+    ("profiles_json", "PROFILES_JSON"),
     ("auto_sync_offline_history", "AUTO_SYNC_OFFLINE_HISTORY"),
     ("scanner_device", "SCANNER_DEVICE"),
     ("scanner_grab", "SCANNER_GRAB"),
