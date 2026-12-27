@@ -111,7 +111,7 @@
       border-color: rgba(56,189,248,0.6);
     }
 
-    input[type="text"], input[type="search"] {
+    input[type="text"], input[type="search"], input[type="number"] {
       width: 100%; height: 44px; border-radius: 12px;
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
       padding: 0 12px; font-size: 16px; outline: none;
@@ -152,13 +152,24 @@
     .food-row { display: flex; align-items: stretch; gap: 6px; }
     .food-row .food-item { flex: 1; min-width: 0; }
     .row-act {
-      width: 36px; flex-shrink: 0; border-radius: 12px;
+      width: 32px; flex-shrink: 0; border-radius: 10px;
       border: 1px solid var(--border); background: var(--bg); color: var(--muted);
-      font-size: 16px; font-weight: 700; cursor: pointer;
+      font-size: 14px; font-weight: 700; cursor: pointer;
     }
     .row-act:active { border-color: var(--accent); color: var(--text); }
-    .scale-bar { display: none; margin-bottom: 8px; }
+    .scale-bar { display: none; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
     .scale-bar.show { display: flex; justify-content: flex-end; }
+    .preset-edit {
+      display: none; margin-bottom: 10px; padding: 10px;
+      border: 1px solid var(--border); border-radius: 12px; background: var(--card-2);
+    }
+    .preset-edit.show { display: block; }
+    .preset-edit-grid {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 8px;
+    }
+    .preset-edit label { display: flex; flex-direction: column; gap: 3px; font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .preset-edit input { height: 36px; font-size: 14px; padding: 0 8px; border-radius: 8px; }
+    .preset-edit-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
     .empty { font-size: 13px; color: var(--muted); text-align: center; padding: 10px 0; }
     .tabs { display: flex; gap: 6px; }
     .tab-btn {
@@ -241,13 +252,31 @@
         <div class="tabs">
           <button type="button" class="tab-btn active" data-tab="recent">Recent</button>
           <button type="button" class="tab-btn" data-tab="top">Top</button>
-          <button type="button" class="tab-btn" data-tab="scale">Scale</button>
+          <button type="button" class="tab-btn" data-tab="scale" id="scaleTabBtn">Scale</button>
           <button id="refreshQuickBtn" class="btn-ghost" type="button">↻</button>
         </div>
       </div>
       <div id="scaleBar" class="scale-bar">
-        <button id="syncPresetsBtn" class="btn-ghost" type="button">Sync Top Foods to Scale</button>
+        <button id="refreshPresetsBtn" class="btn-ghost" type="button">Reload from Scale</button>
+        <button id="syncPresetsBtn" class="btn-ghost" type="button">Sync Top Foods</button>
       </div>
+      <form id="presetEditCard" class="preset-edit">
+        <div class="section-head" style="margin-bottom:6px">
+          <span class="section-title" id="presetEditTitle">Edit Preset</span>
+        </div>
+        <input id="peName" type="text" maxlength="20" placeholder="Name (max 20 chars)" required />
+        <div class="preset-edit-grid">
+          <label>kcal<input id="peKcal" type="number" step="0.1" min="0" required /></label>
+          <label>carbs<input id="peCarb" type="number" step="0.1" min="0" required /></label>
+          <label>prot<input id="peProt" type="number" step="0.1" min="0" required /></label>
+          <label>fat<input id="peFat" type="number" step="0.1" min="0" required /></label>
+          <label>salt<input id="peSalt" type="number" step="0.01" min="0" required /></label>
+        </div>
+        <div class="preset-edit-actions">
+          <button id="peCancelBtn" class="btn-ghost" type="button">Cancel</button>
+          <button id="peSaveBtn" class="btn-ghost" type="submit" style="background:var(--accent);color:#082f49;border-color:var(--accent)">Save to Scale</button>
+        </div>
+      </form>
       <div id="quickList" class="food-list"><div class="empty">Loading…</div></div>
     </section>
   </main>
@@ -258,6 +287,7 @@
       quickTab: "recent",
       quickData: { recent: [], top: [], scale: [] },
       lastEventKey: null,
+      editingSlot: null,
       searchTimer: null,
       toastTimer: null,
     };
@@ -294,7 +324,10 @@
           `${fmt(p.carbs_100g)}c · ${fmt(p.protein_100g)}p · ${fmt(p.fat_100g)}f / 100g`,
         ].filter(Boolean).join(" — ");
         const actBtn = f.slot_id != null
-          ? `<button type="button" class="row-act" data-action="remove" data-slot="${escapeHtml(f.slot_id)}" title="Remove from scale">×</button>`
+          ? `<button type="button" class="row-act" data-action="up" data-slot="${escapeHtml(f.slot_id)}" title="Move up">↑</button>`
+            + `<button type="button" class="row-act" data-action="down" data-slot="${escapeHtml(f.slot_id)}" title="Move down">↓</button>`
+            + `<button type="button" class="row-act" data-action="edit" data-slot="${escapeHtml(f.slot_id)}" title="Edit preset">✎</button>`
+            + `<button type="button" class="row-act" data-action="remove" data-slot="${escapeHtml(f.slot_id)}" title="Remove from scale">×</button>`
           : (f.food_id
               ? `<button type="button" class="row-act" data-action="pin" data-id="${escapeHtml(f.food_id)}" title="Pin to scale presets">+</button>`
               : "");
@@ -332,6 +365,12 @@
             pinFoodToScale(btn.dataset.id);
           } else if (btn.dataset.action === "remove" && btn.dataset.slot !== "") {
             removeScalePreset(Number(btn.dataset.slot));
+          } else if (btn.dataset.action === "up" && btn.dataset.slot !== "") {
+            moveScalePreset(Number(btn.dataset.slot), "up");
+          } else if (btn.dataset.action === "down" && btn.dataset.slot !== "") {
+            moveScalePreset(Number(btn.dataset.slot), "down");
+          } else if (btn.dataset.action === "edit" && btn.dataset.slot !== "") {
+            openPresetEditor(Number(btn.dataset.slot));
           }
         });
       });
@@ -447,11 +486,92 @@
           method: "DELETE",
         });
         state.quickData.scale = res.presets || [];
+        updateScaleTabLabel();
         renderQuickTab();
         showToast(`Removed preset #${slotId}`, "ok");
       } catch (err) {
         showToast(`Remove failed: ${err.message}`, "err");
       }
+    }
+
+    async function refreshScalePresets() {
+      try {
+        const res = await apiJson("presets/refresh", { method: "POST" });
+        state.quickData.scale = res.presets || [];
+        updateScaleTabLabel();
+        renderQuickTab();
+        showToast(`Loaded ${res.count} presets from scale`, "ok");
+      } catch (err) {
+        showToast(`Reload failed: ${err.message}`, "err");
+      }
+    }
+
+    async function moveScalePreset(slotId, direction) {
+      try {
+        const res = await apiJson(`presets/${encodeURIComponent(slotId)}/move`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ direction }),
+        });
+        state.quickData.scale = res.presets || [];
+        updateScaleTabLabel();
+        renderQuickTab();
+      } catch (err) {
+        showToast(`Reorder failed: ${err.message}`, "err");
+      }
+    }
+
+    function openPresetEditor(slotId) {
+      const preset = (state.quickData.scale || []).find((p) => p.slot_id === slotId);
+      if (!preset) return;
+      const p = preset.per_100g || {};
+      state.editingSlot = slotId;
+      $("presetEditTitle").textContent = `Edit Preset #${slotId} (per 100g)`;
+      $("peName").value = preset.name || "";
+      $("peKcal").value = fmt(p.calories_100g, 1);
+      $("peCarb").value = fmt(p.carbs_100g, 1);
+      $("peProt").value = fmt(p.protein_100g, 1);
+      $("peFat").value = fmt(p.fat_100g, 1);
+      $("peSalt").value = fmt(p.salt_100g, 2);
+      $("presetEditCard").className = "preset-edit show";
+      $("peName").focus();
+    }
+
+    function closePresetEditor() {
+      state.editingSlot = null;
+      $("presetEditCard").className = "preset-edit";
+    }
+
+    async function savePresetEdit(e) {
+      e.preventDefault();
+      if (state.editingSlot == null) return;
+      const slotId = state.editingSlot;
+      try {
+        const res = await apiJson(`presets/${encodeURIComponent(slotId)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: $("peName").value.trim(),
+            calories_100g: Number($("peKcal").value || 0),
+            carbs_100g: Number($("peCarb").value || 0),
+            protein_100g: Number($("peProt").value || 0),
+            fat_100g: Number($("peFat").value || 0),
+            salt_100g: Number($("peSalt").value || 0),
+          }),
+        });
+        state.quickData.scale = res.presets || [];
+        updateScaleTabLabel();
+        closePresetEditor();
+        renderQuickTab();
+        showToast(`Saved preset #${slotId} to scale`, "ok");
+      } catch (err) {
+        showToast(`Save failed: ${err.message}`, "err");
+      }
+    }
+
+    function updateScaleTabLabel() {
+      const n = (state.quickData.scale || []).length;
+      $("scaleTabBtn").textContent = n > 0 ? `Scale (${n})` : "Scale";
     }
 
     async function runSearch(q) {
@@ -482,8 +602,12 @@
 
     function renderQuickTab() {
       $("scaleBar").className = state.quickTab === "scale" ? "scale-bar show" : "scale-bar";
+      if (state.quickTab !== "scale") closePresetEditor();
       const items = state.quickData[state.quickTab] || [];
-      renderFoodList($("quickList"), items, `No ${state.quickTab} foods yet.`);
+      const emptyMsg = state.quickTab === "scale"
+        ? "No scale presets loaded yet — turn on the scale or tap Reload from Scale."
+        : `No ${state.quickTab} foods yet.`;
+      renderFoodList($("quickList"), items, emptyMsg);
     }
 
     async function pollStatus() {
@@ -500,6 +624,7 @@
           const next = JSON.stringify(sc.presets);
           if (prev !== next) {
             state.quickData.scale = sc.presets;
+            updateScaleTabLabel();
             if (state.quickTab === "scale") renderQuickTab();
           }
         }
@@ -600,7 +725,10 @@
       $("resultsCard").style.display = "none";
     });
     $("refreshQuickBtn").addEventListener("click", loadQuickFoods);
+    $("refreshPresetsBtn").addEventListener("click", refreshScalePresets);
     $("syncPresetsBtn").addEventListener("click", syncTopPresets);
+    $("peCancelBtn").addEventListener("click", closePresetEditor);
+    $("presetEditCard").addEventListener("submit", savePresetEdit);
     $("logoutBtn").addEventListener("click", async () => {
       await fetch("auth/logout", { method: "POST" });
       window.location.reload();

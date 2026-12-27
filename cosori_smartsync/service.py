@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -168,6 +168,7 @@ class BridgeOrchestrator:
         self.active_notes: str | None = None
         self.last_event: dict[str, Any] | None = None
         self._last_confirmed_tick_monotonic: float | None = None
+        self._cached_presets: list[ScalePreset] = []
 
         self._running = False
         self._tasks: list[asyncio.Task[Any]] = []
@@ -322,16 +323,114 @@ class BridgeOrchestrator:
             "top": [f.summary() for f in data.get("top", [])],
         }
 
+    def _active_presets_list(self) -> list[ScalePreset]:
+        live = list(getattr(self.scale, "presets", None) or []) if self.scale is not None else []
+        if live:
+            return live
+        return list(self._cached_presets)
+
     def get_scale_presets(self) -> list[dict[str, Any]]:
-        """Return compact summaries of the presets loaded from the connected scale."""
-        if self.scale is None:
-            return []
-        return [p.summary() for p in (getattr(self.scale, "presets", None) or [])]
+        """Return compact summaries of the scale presets (cached while asleep)."""
+        return [p.summary() for p in self._active_presets_list()]
 
     def _require_connected_scale(self) -> Any:
         if self.scale is None or not self.scale.connected:
             raise CosoriNotConnectedError("Cosori scale is not connected")
         return self.scale
+
+    async def refresh_presets(self) -> dict[str, Any]:
+        """Re-query presets from the connected scale via `0x4443`."""
+        scale = self._require_connected_scale()
+        loaded = list(await scale.query_presets())
+        self._cached_presets = loaded
+        return {
+            "status": "ok",
+            "count": len(loaded),
+            "presets": [p.summary() for p in loaded],
+        }
+
+    async def edit_preset(
+        self,
+        slot_id: int,
+        *,
+        name: str,
+        calories_100g: float,
+        carbs_100g: float,
+        protein_100g: float,
+        fat_100g: float,
+        salt_100g: float,
+        sodium_mg_100g: float | None = None,
+    ) -> dict[str, Any]:
+        """Update a preset slot's name and per-100g macros via `0x4440`."""
+        scale = self._require_connected_scale()
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Preset name cannot be empty")
+        existing = self._active_presets_list()
+        idx = next((i for i, p in enumerate(existing) if p.slot_id == slot_id), None)
+        if idx is None:
+            return {"status": "not_found", "slot_id": slot_id}
+
+        old_nut = existing[idx].nutrition
+        ref = existing[idx].reference_weight_g if existing[idx].reference_weight_g > 0 else 100.0
+        scale_factor = 100.0 / ref
+        sodium_mg = (
+            float(sodium_mg_100g)
+            if sodium_mg_100g is not None
+            else float(salt_100g) * 400.0
+        )
+        updated_nut = NutritionValues(
+            calories_kcal=max(0.0, float(calories_100g)),
+            protein_g=max(0.0, float(protein_100g)),
+            total_fat_g=max(0.0, float(fat_100g)),
+            saturated_fat_g=round(old_nut.saturated_fat_g * scale_factor, 1),
+            trans_fat_g=round(old_nut.trans_fat_g * scale_factor, 1),
+            total_carbs_g=max(0.0, float(carbs_100g)),
+            dietary_fiber_g=round(old_nut.dietary_fiber_g * scale_factor, 1),
+            sugars_g=round(old_nut.sugars_g * scale_factor, 1),
+            cholesterol_mg=round(old_nut.cholesterol_mg * scale_factor, 1),
+            sodium_mg=max(0.0, sodium_mg),
+            iron_mg=round(old_nut.iron_mg * scale_factor, 1),
+        )
+        existing[idx] = ScalePreset(
+            slot_id=slot_id,
+            name=clean_name,
+            reference_weight_g=100.0,
+            nutrition=updated_nut,
+        )
+        saved = list(await scale.set_presets(existing))
+        self._cached_presets = saved
+        result = {
+            "status": "ok",
+            "count": len(saved),
+            "presets": [p.summary() for p in saved],
+        }
+        self.last_event = result
+        return result
+
+    async def move_preset(self, slot_id: int, direction: str) -> dict[str, Any]:
+        """Swap a preset slot up or down and rewrite slots via `0x4440`."""
+        scale = self._require_connected_scale()
+        if direction not in ("up", "down"):
+            raise ValueError("direction must be 'up' or 'down'")
+        existing = self._active_presets_list()
+        idx = next((i for i, p in enumerate(existing) if p.slot_id == slot_id), None)
+        if idx is None:
+            return {"status": "not_found", "slot_id": slot_id}
+
+        target_idx = idx - 1 if direction == "up" else idx + 1
+        if 0 <= target_idx < len(existing):
+            existing[idx], existing[target_idx] = existing[target_idx], existing[idx]
+
+        saved = list(await scale.set_presets(existing))
+        self._cached_presets = saved
+        result = {
+            "status": "ok",
+            "count": len(saved),
+            "presets": [p.summary() for p in saved],
+        }
+        self.last_event = result
+        return result
 
     async def sync_top_presets(self, *, limit: int = 6) -> dict[str, Any]:
         """Push top (topped up with recent) SparkyFitness foods to scale preset slots."""
@@ -349,7 +448,8 @@ class BridgeOrchestrator:
                 break
 
         presets = [_sparky_food_to_preset(i, food) for i, food in enumerate(picked, start=1)]
-        saved = await scale.set_presets(presets)
+        saved = list(await scale.set_presets(presets))
+        self._cached_presets = saved
         result = {
             "status": "ok",
             "count": len(saved),
@@ -373,7 +473,7 @@ class BridgeOrchestrator:
         if food is None:
             return {"status": "not_found", "food_id": clean_id}
 
-        existing = list(getattr(scale, "presets", None) or [])
+        existing = self._active_presets_list()
         target_name = food.name.strip().lower()
         new_preset = _sparky_food_to_preset(len(existing) + 1, food)
         updated: list[ScalePreset] = []
@@ -396,7 +496,8 @@ class BridgeOrchestrator:
             if len(updated) > max_slots:
                 updated = updated[-max_slots:]
 
-        saved = await scale.set_presets(updated)
+        saved = list(await scale.set_presets(updated))
+        self._cached_presets = saved
         result = {
             "status": "ok",
             "count": len(saved),
@@ -408,12 +509,13 @@ class BridgeOrchestrator:
     async def remove_preset(self, slot_id: int) -> dict[str, Any]:
         """Remove a preset slot from the scale and rewrite remaining slots via `0x4440`."""
         scale = self._require_connected_scale()
-        existing = list(getattr(scale, "presets", None) or [])
+        existing = self._active_presets_list()
         remaining = [p for p in existing if p.slot_id != slot_id]
         if len(remaining) == len(existing):
             return {"status": "not_found", "slot_id": slot_id}
 
-        saved = await scale.set_presets(remaining)
+        saved = list(await scale.set_presets(remaining))
+        self._cached_presets = saved
         result = {
             "status": "ok",
             "count": len(saved),
@@ -430,7 +532,7 @@ class BridgeOrchestrator:
         notes: str | None = None,
     ) -> dict[str, Any]:
         """Select a built-in/saved scale preset by slot_id and push it to the scale."""
-        presets = getattr(self.scale, "presets", None) or [] if self.scale is not None else []
+        presets = self._active_presets_list()
         match = next((p for p in presets if p.slot_id == slot_id), None)
         if match is None:
             result = {"status": "not_found", "slot_id": slot_id}
@@ -742,6 +844,8 @@ class BridgeOrchestrator:
                     await new_scale.connect(timeout=10.0)
                     if not new_scale.connected:
                         raise ConnectionError("Scale disconnected during initialization")
+                    if getattr(new_scale, "presets", None):
+                        self._cached_presets = list(new_scale.presets)
                     _LOGGER.info("Connected to Cosori scale")
                     if self.mqtt is not None:
                         self.mqtt.publish_scale_connected(True)
@@ -848,6 +952,20 @@ class PresetAddRequest(BaseModel):
     food_id: str = Field(..., description="SparkyFitness food UUID to pin to the scale.")
 
 
+class PresetEditRequest(BaseModel):
+    name: str = Field(..., min_length=1, description="Preset display name (truncated to 20 bytes).")
+    calories_100g: float = Field(..., ge=0.0)
+    carbs_100g: float = Field(..., ge=0.0)
+    protein_100g: float = Field(..., ge=0.0)
+    fat_100g: float = Field(..., ge=0.0)
+    salt_100g: float = Field(default=0.0, ge=0.0)
+    sodium_mg_100g: float | None = Field(default=None, ge=0.0)
+
+
+class PresetMoveRequest(BaseModel):
+    direction: Literal["up", "down"]
+
+
 class LoginRequest(BaseModel):
     password: str = Field(..., description="Configured WEB_PASSWORD.")
 
@@ -891,7 +1009,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.8", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.9", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -961,7 +1079,10 @@ def create_app(
     async def index() -> HTMLResponse:
         if not UI_HTML_PATH.exists():
             raise HTTPException(status_code=404, detail="ui.html not found")
-        return HTMLResponse(content=UI_HTML_PATH.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            content=UI_HTML_PATH.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/status")
     async def get_status(request: Request) -> dict[str, Any]:
@@ -983,6 +1104,15 @@ def create_app(
     @app.get("/presets")
     async def list_presets() -> dict[str, Any]:
         return {"presets": orchestrator.get_scale_presets()}
+
+    @app.post("/presets/refresh")
+    async def refresh_presets() -> dict[str, Any]:
+        try:
+            return await orchestrator.refresh_presets()
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
 
     @app.post("/presets/sync")
     async def sync_presets(body: PresetSyncRequest | None = None) -> dict[str, Any]:
@@ -1022,6 +1152,45 @@ def create_app(
             meal_type=body.meal_type if body else None,
             notes=body.notes if body else None,
         )
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.put("/presets/{slot_id}")
+    async def edit_preset(slot_id: int, body: PresetEditRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.edit_preset(
+                slot_id,
+                name=body.name,
+                calories_100g=body.calories_100g,
+                carbs_100g=body.carbs_100g,
+                protein_100g=body.protein_100g,
+                fat_100g=body.fat_100g,
+                salt_100g=body.salt_100g,
+                sodium_mg_100g=body.sodium_mg_100g,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.post("/presets/{slot_id}/move")
+    async def move_preset(slot_id: int, body: PresetMoveRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.move_preset(slot_id, body.direction)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
         if result.get("status") == "not_found":
             raise HTTPException(status_code=404, detail=result)
         return result

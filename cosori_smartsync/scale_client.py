@@ -923,7 +923,14 @@ class CosoriScaleClient:
 
         self.active_preset_index = None
         self._active_profile = profile
-        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=1.0)
+        await self.request(
+            CMD_SET_SAVE_STATE,
+            b"\x01",
+            response_optional=True,
+            timeout=1.0,
+            max_chunk_size=20,
+            inter_chunk_delay=0.005,
+        )
         await self._push_food_context(profile, self.latest_weight_g or 0.0)
         self._weight_changed_event.clear()
         self._ensure_nutrition_task()
@@ -1092,6 +1099,8 @@ class CosoriScaleClient:
                 ts_payload,
                 response_optional=True,
                 timeout=1.5,
+                max_chunk_size=20,
+                inter_chunk_delay=0.005,
             )
         except CosoriScaleError:
             _LOGGER.debug("0xA081 time sync failed", exc_info=True)
@@ -1107,8 +1116,8 @@ class CosoriScaleClient:
         # 4. Query built-in / saved scale presets
         try:
             await self.query_presets()
-        except CosoriScaleError:
-            _LOGGER.debug("0x4443 preset query failed", exc_info=True)
+        except CosoriScaleError as err:
+            _LOGGER.warning("0x4443 preset query failed: %s", err)
 
     async def query_presets(self) -> list[ScalePreset]:
         """Fetch all pages of built-in/saved quick-food presets from the scale."""
@@ -1116,7 +1125,13 @@ class CosoriScaleClient:
         page = 1
         total_pages = 1
         while page <= total_pages and page <= 20:
-            resp = await self.request(CMD_QUERY_PRESETS, bytes([page]), timeout=2.0)
+            resp = await self.request(
+                CMD_QUERY_PRESETS,
+                bytes([page]),
+                timeout=3.0,
+                max_chunk_size=20,
+                inter_chunk_delay=0.005,
+            )
             if not resp:
                 break
             cur_page, resp_total, items = parse_presets_page(resp)

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.9
+- Fixed `0x4443` preset loading by using 20-byte GATT chunking on all post-handshake commands (`0x4443`, `0x444C`, `0xA081`), logging query errors at `WARNING`, and caching presets in memory so they remain visible in the WebUI while the scale sleeps.
+- Added `Cache-Control: no-store` on `GET /` so browsers and Home Assistant Ingress always load the latest `ui.html` after updates.
+- Added full inline preset management to the **Scale** tab: live count (`Scale (N)`), **Reload from Scale** (`POST /presets/refresh`), **Edit** (`✎` / `PUT /presets/{slot_id}`), **Reorder** (`↑`/`↓` / `POST /presets/{slot_id}/move`), **Delete** (`×`), and **Sync Top Foods**.
+
 ## 0.2.8
 - Added writing & syncing SparkyFitness foods directly onto the Cosori scale's built-in preset slots using the decoded `0x4440` command (verified byte-for-byte against live VeSync capture, 20-byte chunked).
 - Added `POST /presets/sync`, `POST /presets/add`, and `DELETE /presets/{slot_id}`, plus **"Sync Top Foods to Scale"**, **pin (`+`)**, and **remove (`×`)** controls in the WebUI.

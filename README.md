@@ -183,9 +183,12 @@ Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) 
 | `GET` | `/foods/quick?limit=10` | Recent and top foods from SparkyFitness |
 | `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name |
 | `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food |
-| `GET` | `/presets` | List built-in / saved quick-food presets read from the connected scale (`0x4443`) |
+| `GET` | `/presets` | List built-in / saved quick-food presets (cached while scale sleeps) |
+| `POST` | `/presets/refresh` | Re-read all preset slots from the connected scale (`0x4443`) |
 | `POST` | `/presets/sync` | Push your top (and recent) SparkyFitness foods onto the scale preset slots (`0x4440`) |
 | `POST` | `/presets/add` | `{"food_id": "<uuid>"}` — pin a SparkyFitness food to the scale's preset slots |
+| `PUT` | `/presets/{slot_id}` | Edit a preset's name and per-100g macros (`calories_100g`, `carbs_100g`, `protein_100g`, `fat_100g`, `salt_100g`) |
+| `POST` | `/presets/{slot_id}/move` | `{"direction": "up" \| "down"}` — reorder a preset slot |
 | `POST` | `/presets/{slot_id}` | Select a scale preset by slot ID (optional `meal_type`, `notes`) |
 | `DELETE` | `/presets/{slot_id}` | Remove a preset slot from the scale and rewrite remaining slots |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
