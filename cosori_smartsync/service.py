@@ -16,6 +16,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import datetime as dt
+import json
 import logging
 import os
 from pathlib import Path
@@ -36,6 +37,7 @@ from scale_client import (
     CosoriScaleError,
     Measurement,
     NutritionValues,
+    OfflineHistoryRecord,
     ScalePreset,
 )
 from scanner import EvdevScanner, ScannerConfig
@@ -79,6 +81,8 @@ class BridgeConfig:
     stale_reading_seconds: float = 10.0
     tick_debounce_seconds: float = 2.0
     reconnect_delay_seconds: float = 3.0
+    auto_sync_offline_history: bool = True
+    state_file: str | None = None
     enable_stdin: bool = True
     host: str = "0.0.0.0"
     port: int = 8000
@@ -106,10 +110,22 @@ class BridgeConfig:
             stale_reading_seconds=float(os.environ.get("STALE_READING_SECONDS", "10.0")),
             tick_debounce_seconds=float(os.environ.get("TICK_DEBOUNCE_SECONDS", "2.0")),
             reconnect_delay_seconds=float(os.environ.get("RECONNECT_DELAY_SECONDS", "3.0")),
+            auto_sync_offline_history=_parse_bool(
+                os.environ.get("AUTO_SYNC_OFFLINE_HISTORY"),
+                True,
+            ),
+            state_file=os.environ.get("STATE_FILE", "").strip() or None,
             enable_stdin=_parse_bool(os.environ.get("ENABLE_STDIN"), True),
             host=os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=int(os.environ.get("PORT", "8000")),
         )
+
+
+def _default_state_path() -> Path:
+    data_dir = Path("/data")
+    if data_dir.is_dir() and os.access(data_dir, os.W_OK):
+        return data_dir / "cosori_state.json"
+    return Path(__file__).resolve().parent.parent / ".cosori_state.json"
 
 
 def _sparky_food_to_preset(slot_id: int, food: SparkyFood) -> ScalePreset:
@@ -169,6 +185,11 @@ class BridgeOrchestrator:
         self.last_event: dict[str, Any] | None = None
         self._last_confirmed_tick_monotonic: float | None = None
         self._cached_presets: list[ScalePreset] = []
+        self._cached_offline_history: list[OfflineHistoryRecord] = []
+        self._state_path = Path(config.state_file) if config.state_file else _default_state_path()
+        self._last_offline_sync_epoch: int | None = None
+        self._handled_history_keys: list[str] = []
+        self._load_state()
 
         self._running = False
         self._tasks: list[asyncio.Task[Any]] = []
@@ -568,6 +589,270 @@ class BridgeOrchestrator:
             resolved_meal,
         )
 
+    # ------------------------------------------------------------------
+    # Persistent State & Offline History (0x4446)
+    # ------------------------------------------------------------------
+    def _load_state(self) -> None:
+        try:
+            if not self._state_path.exists():
+                return
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            epoch = data.get("last_offline_sync_epoch")
+            if isinstance(epoch, int):
+                self._last_offline_sync_epoch = epoch
+            keys = data.get("handled_keys")
+            if isinstance(keys, list):
+                self._handled_history_keys = [str(k) for k in keys][-500:]
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Could not load state file %s: %s", self._state_path, err)
+
+    def _save_state(self) -> None:
+        payload = {
+            "last_offline_sync_epoch": self._last_offline_sync_epoch,
+            "handled_keys": self._handled_history_keys[-500:],
+        }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except OSError as err:
+            _LOGGER.warning("Could not save state file %s: %s", self._state_path, err)
+
+    def _mark_history_handled(self, key: str, *, timestamp: int | None = None) -> None:
+        if key not in self._handled_history_keys:
+            self._handled_history_keys.append(key)
+            if len(self._handled_history_keys) > 500:
+                self._handled_history_keys = self._handled_history_keys[-500:]
+        if timestamp is not None:
+            self._last_offline_sync_epoch = max(
+                self._last_offline_sync_epoch or 0,
+                int(timestamp),
+            )
+        self._save_state()
+
+    def _current_offline_history_objects(self) -> list[OfflineHistoryRecord]:
+        live = getattr(self.scale, "offline_history", None) if self.scale else None
+        if live:
+            self._cached_offline_history = list(live)
+        return list(self._cached_offline_history)
+
+    def get_offline_history(self, *, include_synced: bool = False) -> list[dict[str, Any]]:
+        """Return cached/live offline weighing records, newest first."""
+        handled = set(self._handled_history_keys)
+        records = sorted(
+            self._current_offline_history_objects(),
+            key=lambda r: (r.timestamp, r.record_id),
+            reverse=True,
+        )
+        out: list[dict[str, Any]] = []
+        for rec in records:
+            is_synced = rec.record_key in handled
+            if is_synced and not include_synced:
+                continue
+            item = rec.summary()
+            item["synced"] = is_synced
+            out.append(item)
+        return out
+
+    async def refresh_offline_history(self) -> dict[str, Any]:
+        """Re-query 0x4446 offline history from the scale and auto-sync new records."""
+        if self.scale is None or not self.scale.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+        records = await self.scale.query_offline_history(since_epoch=0)
+        self._cached_offline_history = list(records)
+        auto_synced = await self._auto_sync_offline_history()
+        unsynced = self.get_offline_history(include_synced=False)
+        return {
+            "status": "ok",
+            "records": unsynced,
+            "unsynced_count": len(unsynced),
+            "auto_synced": auto_synced,
+        }
+
+    async def _match_sparky_food_by_name(self, name: str) -> SparkyFood | None:
+        try:
+            candidates = await self.sparky.search_foods(name, limit=10)
+            target = name.strip().lower()
+            return next(
+                (c for c in candidates if c.food_id and c.name.strip().lower() == target),
+                None,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Name match search for %r failed (%s); logging directly", name, err)
+            return None
+
+    async def log_offline_record(
+        self,
+        record_key: str,
+        *,
+        meal_type: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Log a specific offline history record to SparkyFitness with its original timestamp."""
+        records = self._current_offline_history_objects()
+        match = next((r for r in records if r.record_key == record_key), None)
+        if match is None:
+            return {"status": "not_found", "record_key": record_key}
+
+        local_dt = match.logged_at.astimezone()
+        entry_date = local_dt.strftime("%Y-%m-%d")
+        entry_time = local_dt.strftime("%H:%M")
+        resolved_meal = meal_type or (
+            infer_meal_type(local_dt)
+            if self.config.default_meal_type.lower() == "auto"
+            else self.config.default_meal_type
+        )
+        resolved_note = (
+            notes
+            if notes is not None
+            else (f"{self.config.entry_note} (offline)" if self.config.entry_note else None)
+        )
+        fallback = SparkyFood.from_scale_preset(
+            match.record_id,
+            match.name,
+            match.to_per_100g(),
+        )
+
+        if self.config.dry_run:
+            payload = self.sparky.build_entry_payload(
+                fallback,
+                match.weight_g,
+                resolved_meal,
+                entry_date=entry_date,
+                entry_time=entry_time,
+                notes=resolved_note,
+            )
+            result = {
+                "status": "dry_run",
+                "record_key": record_key,
+                "weight_g": round(match.weight_g, 1),
+                "meal_type": resolved_meal,
+                "food": match.name,
+                "entry_date": entry_date,
+                "entry_time": entry_time,
+                "would_post": payload,
+            }
+            self.last_event = result
+            _LOGGER.info(
+                "[DRY RUN] Would sync offline %.1fg of %r (%s %s) to %s",
+                match.weight_g,
+                match.name,
+                entry_date,
+                entry_time,
+                resolved_meal,
+            )
+            return result
+
+        exact = await self._match_sparky_food_by_name(match.name)
+        food_to_log = exact or fallback
+        if exact is not None:
+            _LOGGER.info(
+                "Matched offline record %r to existing SparkyFitness food %s",
+                match.name,
+                exact.food_id,
+            )
+        entry = await self.sparky.log_entry(
+            food_to_log,
+            match.weight_g,
+            resolved_meal,
+            entry_date=entry_date,
+            entry_time=entry_time,
+            notes=resolved_note,
+        )
+        self._mark_history_handled(match.record_key, timestamp=match.timestamp)
+        result = {
+            "status": "logged",
+            "record_key": record_key,
+            "weight_g": round(match.weight_g, 1),
+            "meal_type": resolved_meal,
+            "food": match.name,
+            "entry_date": entry_date,
+            "entry_time": entry_time,
+            "entry": entry,
+        }
+        self.last_event = result
+        if self.mqtt is not None:
+            self.mqtt.publish_last_logged(result)
+        _LOGGER.info(
+            "Synced offline %.1fg of %r (%s %s) to %s",
+            match.weight_g,
+            match.name,
+            entry_date,
+            entry_time,
+            resolved_meal,
+        )
+        return result
+
+    def dismiss_offline_record(self, record_key: str) -> dict[str, Any]:
+        """Mark an offline history record as dismissed without logging it."""
+        records = self._current_offline_history_objects()
+        match = next((r for r in records if r.record_key == record_key), None)
+        if match is None:
+            return {"status": "not_found", "record_key": record_key}
+        self._mark_history_handled(match.record_key, timestamp=match.timestamp)
+        return {
+            "status": "dismissed",
+            "record_key": record_key,
+            "records": self.get_offline_history(),
+        }
+
+    async def sync_all_offline_history(self) -> dict[str, Any]:
+        """Log all currently unsynced offline records in chronological order."""
+        handled = set(self._handled_history_keys)
+        pending = sorted(
+            (r for r in self._current_offline_history_objects() if r.record_key not in handled),
+            key=lambda r: (r.timestamp, r.record_id),
+        )
+        results: list[dict[str, Any]] = []
+        for rec in pending:
+            results.append(await self.log_offline_record(rec.record_key))
+        return {
+            "status": "ok",
+            "dry_run": self.config.dry_run,
+            "synced_count": sum(1 for r in results if r.get("status") == "logged"),
+            "results": results,
+            "records": self.get_offline_history(),
+        }
+
+    async def _auto_sync_offline_history(self) -> list[dict[str, Any]]:
+        """Auto-sync new offline records strictly newer than the last checkpoint.
+
+        On first run (no checkpoint yet), records the current time as the
+        baseline so pre-existing historical scale entries stay visible in the
+        History tab for manual review instead of spamming SparkyFitness.
+        """
+        if self._last_offline_sync_epoch is None:
+            self._last_offline_sync_epoch = int(time.time())
+            self._save_state()
+            return []
+        if not self.config.auto_sync_offline_history:
+            return []
+
+        handled = set(self._handled_history_keys)
+        new_records = sorted(
+            (
+                r
+                for r in self._current_offline_history_objects()
+                if r.timestamp > self._last_offline_sync_epoch
+                and r.record_key not in handled
+                and r.weight_g >= self.config.min_weight_g
+            ),
+            key=lambda r: (r.timestamp, r.record_id),
+        )
+        results: list[dict[str, Any]] = []
+        for rec in new_records:
+            try:
+                results.append(await self.log_offline_record(rec.record_key))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Auto-sync failed for offline record %s (%r): %s",
+                    rec.record_key,
+                    rec.name,
+                    err,
+                )
+        return results
+
     async def handle_tick_confirm(self, final_weight_g: float) -> dict[str, Any]:
         """Handle physical tick confirmation from the scale with guardrails."""
         food = self.active_food
@@ -674,26 +959,14 @@ class BridgeOrchestrator:
         try:
             food_to_log = food
             if food.source == "scale_preset" and food.food_id is None:
-                try:
-                    candidates = await self.sparky.search_foods(food.name, limit=10)
-                    target = food.name.strip().lower()
-                    exact = next(
-                        (
-                            c
-                            for c in candidates
-                            if c.food_id and c.name.strip().lower() == target
-                        ),
-                        None,
+                exact = await self._match_sparky_food_by_name(food.name)
+                if exact is not None:
+                    _LOGGER.info(
+                        "Matched scale preset %r to existing SparkyFitness food %s",
+                        food.name,
+                        exact.food_id,
                     )
-                    if exact is not None:
-                        _LOGGER.info(
-                            "Matched scale preset %r to existing SparkyFitness food %s",
-                            food.name,
-                            exact.food_id,
-                        )
-                        food_to_log = exact
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Preset name match search failed (%s); logging directly", err)
+                    food_to_log = exact
 
             entry = await self.sparky.log_entry(
                 food_to_log,
@@ -752,6 +1025,7 @@ class BridgeOrchestrator:
             "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
             "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
             "presets": self.get_scale_presets(),
+            "offline_history": self.get_offline_history(),
         }
         active_scaled: dict[str, float] | None = None
         if self.active_food is not None:
@@ -846,6 +1120,9 @@ class BridgeOrchestrator:
                         raise ConnectionError("Scale disconnected during initialization")
                     if getattr(new_scale, "presets", None):
                         self._cached_presets = list(new_scale.presets)
+                    if getattr(new_scale, "offline_history", None) is not None:
+                        self._cached_offline_history = list(new_scale.offline_history)
+                    await self._auto_sync_offline_history()
                     _LOGGER.info("Connected to Cosori scale")
                     if self.mqtt is not None:
                         self.mqtt.publish_scale_connected(True)
@@ -1010,7 +1287,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.11", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.12", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -1216,6 +1493,53 @@ def create_app(
         except CosoriScaleError as err:
             raise HTTPException(status_code=502, detail=str(err)) from err
 
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.get("/history")
+    async def list_offline_history(
+        include_synced: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return {"records": orchestrator.get_offline_history(include_synced=include_synced)}
+
+    @app.post("/history/refresh")
+    async def refresh_offline_history() -> dict[str, Any]:
+        try:
+            return await orchestrator.refresh_offline_history()
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.post("/history/sync")
+    async def sync_offline_history() -> dict[str, Any]:
+        try:
+            return await orchestrator.sync_all_offline_history()
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.post("/history/{record_key}/log")
+    async def log_offline_history_record(
+        record_key: str,
+        body: PresetSelectRequest | None = None,
+    ) -> dict[str, Any]:
+        try:
+            result = await orchestrator.log_offline_record(
+                record_key,
+                meal_type=body.meal_type if body else None,
+                notes=body.notes if body else None,
+            )
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.post("/history/{record_key}/dismiss")
+    async def dismiss_offline_history_record(record_key: str) -> dict[str, Any]:
+        result = orchestrator.dismiss_offline_record(record_key)
         if result.get("status") == "not_found":
             raise HTTPException(status_code=404, detail=result)
         return result

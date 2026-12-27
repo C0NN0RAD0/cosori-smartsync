@@ -68,6 +68,9 @@ configuration:
   reconnect_delay_seconds:
     name: BLE Reconnect Delay (s)
     description: Delay before retrying after a Bluetooth connection error (default 3.0).
+  auto_sync_offline_history:
+    name: Auto-Sync Offline History
+    description: Automatically log new preset weighings recorded while the scale was disconnected (existing history stays in the History tab for manual review on first run).
   web_password:
     name: WebUI & API Password (Optional)
     description: Protect the WebUI and HTTP API with a password (leave blank to disable). Home Assistant Ingress is bypassed automatically.

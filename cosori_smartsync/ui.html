@@ -297,12 +297,17 @@
           <button type="button" class="tab-btn active" data-tab="recent">Recent</button>
           <button type="button" class="tab-btn" data-tab="top">Top</button>
           <button type="button" class="tab-btn" data-tab="scale" id="scaleTabBtn">Scale</button>
+          <button type="button" class="tab-btn" data-tab="history" id="historyTabBtn">History</button>
           <button id="refreshQuickBtn" class="btn-ghost" type="button">↻</button>
         </div>
       </div>
       <div id="scaleBar" class="scale-bar">
         <button id="refreshPresetsBtn" class="btn-ghost" type="button">Reload from Scale</button>
         <button id="syncPresetsBtn" class="btn-ghost" type="button">Sync Top Foods</button>
+      </div>
+      <div id="historyBar" class="scale-bar">
+        <button id="refreshHistoryBtn" class="btn-ghost" type="button">Reload History</button>
+        <button id="syncHistoryBtn" class="btn-ghost" type="button">Sync All</button>
       </div>
       <form id="presetEditCard" class="preset-edit">
         <div class="section-head" style="margin-bottom:6px">
@@ -345,7 +350,7 @@
     const state = {
       meal: "",
       quickTab: "recent",
-      quickData: { recent: [], top: [], scale: [] },
+      quickData: { recent: [], top: [], scale: [], history: [] },
       lastEventKey: null,
       editingSlot: null,
       searchTimer: null,
@@ -640,6 +645,133 @@
       $("scaleTabBtn").textContent = n > 0 ? `Scale (${n})` : "Scale";
     }
 
+    function updateHistoryTabLabel() {
+      const n = (state.quickData.history || []).length;
+      $("historyTabBtn").textContent = n > 0 ? `History (${n})` : "History";
+    }
+
+    function formatShortTime(iso) {
+      if (!iso) return "";
+      try {
+        const d = new Date(iso);
+        const now = new Date();
+        const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        if (d.toDateString() === now.toDateString()) return time;
+        return `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function renderHistoryList(container, items) {
+      if (!items || !items.length) {
+        container.innerHTML = `<div class="empty">No unsynced offline weighings.</div>`;
+        return;
+      }
+      container.innerHTML = items.map((r) => {
+        const t = r.totals || {};
+        const sub = [
+          `${fmt(r.weight_g, 1)} g`,
+          formatShortTime(r.logged_at),
+          `${fmt(t.carbs_g)}c · ${fmt(t.protein_g)}p · ${fmt(t.fat_g)}f`,
+        ].filter(Boolean).join(" • ");
+        const key = escapeHtml(r.record_key);
+        return `
+          <div class="food-row">
+            <div class="food-item" style="cursor:default">
+              <div>
+                <div class="fn">${escapeHtml(r.name)}</div>
+                <div class="fb">${escapeHtml(sub)}</div>
+              </div>
+              <div class="fk">${fmt(t.calories_kcal, 0)} kcal</div>
+            </div>
+            <button type="button" class="row-act" data-action="log-history" data-key="${key}" title="Log to SparkyFitness">✓</button>
+            <button type="button" class="row-act" data-action="dismiss-history" data-key="${key}" title="Dismiss">×</button>
+          </div>
+        `;
+      }).join("");
+
+      container.querySelectorAll(".row-act").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const key = btn.dataset.key;
+          if (!key) return;
+          if (btn.dataset.action === "log-history") logHistoryRecord(key);
+          else if (btn.dataset.action === "dismiss-history") dismissHistoryRecord(key);
+        });
+      });
+    }
+
+    async function refreshOfflineHistory() {
+      try {
+        const res = await apiJson("history/refresh", { method: "POST" });
+        state.quickData.history = res.records || [];
+        updateHistoryTabLabel();
+        renderQuickTab();
+        const synced = (res.auto_synced || []).filter((x) => x.status === "logged").length;
+        showToast(
+          synced > 0
+            ? `Auto-synced ${synced} offline weighing(s); ${res.unsynced_count} remaining`
+            : `Loaded ${res.unsynced_count} unsynced offline weighing(s)`,
+          "ok"
+        );
+      } catch (err) {
+        showToast(`History reload failed: ${err.message}`, "err");
+      }
+    }
+
+    async function syncAllHistory() {
+      try {
+        const res = await apiJson("history/sync", { method: "POST" });
+        state.quickData.history = res.records || [];
+        updateHistoryTabLabel();
+        renderQuickTab();
+        showToast(
+          res.dry_run
+            ? `[DRY RUN] Previewed ${(res.results || []).length} offline weighing(s)`
+            : `Logged ${res.synced_count} offline weighing(s)`,
+          res.dry_run ? "warn" : "ok"
+        );
+      } catch (err) {
+        showToast(`History sync failed: ${err.message}`, "err");
+      }
+    }
+
+    async function logHistoryRecord(recordKey) {
+      try {
+        const res = await apiJson(`history/${encodeURIComponent(recordKey)}/log`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(optionalBodyFields()),
+        });
+        if (res.status === "dry_run") {
+          showToast(`[DRY RUN] Would log ${fmt(res.weight_g)}g of ${res.food} (${res.entry_time})`, "warn");
+        } else {
+          showToast(`Logged ${fmt(res.weight_g)}g of ${res.food} (${res.entry_time})`, "ok");
+          state.quickData.history = (state.quickData.history || []).filter((r) => r.record_key !== recordKey);
+          updateHistoryTabLabel();
+          renderQuickTab();
+        }
+        pollStatus();
+      } catch (err) {
+        showToast(`Log failed: ${err.message}`, "err");
+      }
+    }
+
+    async function dismissHistoryRecord(recordKey) {
+      try {
+        const res = await apiJson(`history/${encodeURIComponent(recordKey)}/dismiss`, {
+          method: "POST",
+        });
+        state.quickData.history = res.records || [];
+        updateHistoryTabLabel();
+        renderQuickTab();
+        showToast("Dismissed offline weighing", "ok");
+      } catch (err) {
+        showToast(`Dismiss failed: ${err.message}`, "err");
+      }
+    }
+
     async function runSearch(q) {
       const clean = q.trim();
       if (!clean || isBarcode(clean)) {
@@ -668,7 +800,12 @@
 
     function renderQuickTab() {
       $("scaleBar").className = state.quickTab === "scale" ? "scale-bar show" : "scale-bar";
+      $("historyBar").className = state.quickTab === "history" ? "scale-bar show" : "scale-bar";
       if (state.quickTab !== "scale") closePresetEditor();
+      if (state.quickTab === "history") {
+        renderHistoryList($("quickList"), state.quickData.history || []);
+        return;
+      }
       const items = state.quickData[state.quickTab] || [];
       const emptyMsg = state.quickTab === "scale"
         ? "No scale presets loaded yet — turn on the scale or tap Reload from Scale."
@@ -692,6 +829,15 @@
             state.quickData.scale = sc.presets;
             updateScaleTabLabel();
             if (state.quickTab === "scale") renderQuickTab();
+          }
+        }
+        if (Array.isArray(sc.offline_history)) {
+          const prevH = JSON.stringify(state.quickData.history);
+          const nextH = JSON.stringify(sc.offline_history);
+          if (prevH !== nextH) {
+            state.quickData.history = sc.offline_history;
+            updateHistoryTabLabel();
+            if (state.quickTab === "history") renderQuickTab();
           }
         }
 
@@ -963,6 +1109,8 @@
     $("refreshQuickBtn").addEventListener("click", loadQuickFoods);
     $("refreshPresetsBtn").addEventListener("click", refreshScalePresets);
     $("syncPresetsBtn").addEventListener("click", syncTopPresets);
+    $("refreshHistoryBtn").addEventListener("click", refreshOfflineHistory);
+    $("syncHistoryBtn").addEventListener("click", syncAllHistory);
     $("peCancelBtn").addEventListener("click", closePresetEditor);
     $("presetEditCard").addEventListener("submit", savePresetEdit);
     $("logoutBtn").addEventListener("click", async () => {

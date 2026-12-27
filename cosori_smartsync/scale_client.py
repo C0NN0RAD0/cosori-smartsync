@@ -700,6 +700,131 @@ def encode_offline_history_request(page: int = 1, since_epoch: int = 0) -> bytes
     return bytes([page & 0xFF]) + (int(since_epoch) & 0xFFFFFFFF).to_bytes(4, "little")
 
 
+@dataclass(frozen=True, slots=True)
+class OfflineHistoryRecord:
+    """A saved weighing logged on the Cosori scale while disconnected (0x4446)."""
+
+    record_id: int
+    name: str
+    weight_g: float
+    value: float
+    unit: str
+    unit_code: int
+    timestamp: int
+    nutrition: NutritionValues
+
+    @property
+    def record_key(self) -> str:
+        """Stable deduplication key combining unix timestamp and scale record ID."""
+        return f"{self.timestamp}:{self.record_id}"
+
+    @property
+    def logged_at(self) -> dt.datetime:
+        """UTC timestamp when the weighing was confirmed on the scale."""
+        return dt.datetime.fromtimestamp(self.timestamp, tz=dt.timezone.utc)
+
+    def to_per_100g(self) -> dict[str, float]:
+        """Scale recorded nutrient totals to per-100g equivalents."""
+        factor = (100.0 / self.weight_g) if self.weight_g > 0 else 0.0
+        sodium_mg = round(self.nutrition.sodium_mg * factor, 1)
+        return {
+            "calories_100g": round(self.nutrition.calories_kcal * factor, 1),
+            "carbs_100g": round(self.nutrition.total_carbs_g * factor, 1),
+            "protein_100g": round(self.nutrition.protein_g * factor, 1),
+            "fat_100g": round(self.nutrition.total_fat_g * factor, 1),
+            "salt_100g": round(sodium_mg / 400.0, 2),
+            "sodium_mg_100g": sodium_mg,
+            "saturated_fat_100g": round(self.nutrition.saturated_fat_g * factor, 1),
+            "trans_fat_100g": round(self.nutrition.trans_fat_g * factor, 1),
+            "fiber_100g": round(self.nutrition.dietary_fiber_g * factor, 1),
+            "sugars_100g": round(self.nutrition.sugars_g * factor, 1),
+            "cholesterol_mg_100g": round(self.nutrition.cholesterol_mg * factor, 1),
+            "iron_mg_100g": round(self.nutrition.iron_mg * factor, 1),
+        }
+
+    def summary(self) -> dict[str, Any]:
+        """Return a JSON-serializable summary of this offline weighing record."""
+        return {
+            "record_key": self.record_key,
+            "record_id": self.record_id,
+            "name": self.name,
+            "weight_g": round(self.weight_g, 1),
+            "value": round(self.value, 1),
+            "unit": self.unit,
+            "timestamp": self.timestamp,
+            "logged_at": self.logged_at.isoformat(),
+            "totals": {
+                "calories_kcal": round(self.nutrition.calories_kcal, 1),
+                "carbs_g": round(self.nutrition.total_carbs_g, 1),
+                "protein_g": round(self.nutrition.protein_g, 1),
+                "fat_g": round(self.nutrition.total_fat_g, 1),
+                "salt_g": round(self.nutrition.sodium_mg / 400.0, 2),
+                "sodium_mg": round(self.nutrition.sodium_mg, 1),
+            },
+            "per_100g": self.to_per_100g(),
+        }
+
+
+def parse_offline_history_page(payload: bytes) -> tuple[int, int, list[OfflineHistoryRecord]]:
+    """Decode a CMD_QUERY_OFFLINE_HISTORY (0x4446) response page.
+
+    Wire format verified from live 159-byte capture:
+      page (u8), total_pages (u8), followed by repeating records until EOF:
+        record_id (u16 LE), weight_raw (u24 LE), name_len (u8),
+        name (UTF-8[name_len]), nutrition (11 x u24 LE = 33B),
+        timestamp (u32 LE), unit_code (u16 LE).
+    """
+    if len(payload) < 2:
+        raise CosoriProtocolError(
+            f"0x4446 offline history payload too short ({len(payload)} bytes)"
+        )
+    page, total_pages = payload[0], payload[1]
+    pos = 2
+    records: list[OfflineHistoryRecord] = []
+    while pos < len(payload):
+        if pos + 6 > len(payload):
+            raise CosoriProtocolError("Truncated 0x4446 offline history record header")
+        record_id = int.from_bytes(payload[pos : pos + 2], "little")
+        weight_raw = _u24le(payload[pos + 2 : pos + 5])
+        name_len = payload[pos + 5]
+        pos += 6
+        if pos + name_len + 33 + 6 > len(payload):
+            raise CosoriProtocolError("Truncated 0x4446 offline history record body")
+        name = payload[pos : pos + name_len].decode("utf-8", "replace")
+        pos += name_len
+        nutrition = decode_nutrition(payload[pos : pos + 33])
+        pos += 33
+        timestamp = int.from_bytes(payload[pos : pos + 4], "little")
+        unit_code = int.from_bytes(payload[pos + 4 : pos + 6], "little")
+        pos += 6
+
+        unit = WEIGHT_UNIT_CODES.get(unit_code, f"0x{unit_code:04x}")
+        divisor = 10.0 if unit in {"g", "mL water", "mL milk"} else 100.0
+        value = weight_raw / divisor
+        if unit in {"g", "mL water", "mL milk"}:
+            weight_g = value
+        elif unit == "oz":
+            weight_g = value * _OZ_TO_G
+        elif unit in {"fl oz water", "fl oz milk"}:
+            weight_g = value * _FL_OZ_TO_G
+        else:
+            weight_g = value
+
+        records.append(
+            OfflineHistoryRecord(
+                record_id=record_id,
+                name=name,
+                weight_g=weight_g,
+                value=value,
+                unit=unit,
+                unit_code=unit_code,
+                timestamp=timestamp,
+                nutrition=nutrition,
+            )
+        )
+    return page, total_pages, records
+
+
 # ---------------------------------------------------------------------------
 # Async BLE Client
 # ---------------------------------------------------------------------------
@@ -738,6 +863,7 @@ class CosoriScaleClient:
         self.last_updated: dt.datetime | None = None
         self.battery_percent: int | None = None
         self.presets: list[ScalePreset] = []
+        self.offline_history: list[OfflineHistoryRecord] = []
         self.active_preset_index: int | None = None
 
         # BLE & session state
@@ -1179,6 +1305,12 @@ class CosoriScaleClient:
         except CosoriScaleError as err:
             _LOGGER.warning("0x4443 preset query failed: %s", err)
 
+        # 5. Query offline weighing history
+        try:
+            await self.query_offline_history(since_epoch=0)
+        except CosoriScaleError as err:
+            _LOGGER.warning("0x4446 offline history query failed: %s", err)
+
     async def query_presets(self) -> list[ScalePreset]:
         """Fetch all pages of built-in/saved quick-food presets from the scale."""
         all_presets: list[ScalePreset] = []
@@ -1231,6 +1363,28 @@ class CosoriScaleClient:
                 total_pages = max(resp_total, cur_page)
             page += 1
         return pages
+
+    async def query_offline_history(
+        self,
+        *,
+        since_epoch: int = 0,
+        max_pages: int = 20,
+    ) -> list[OfflineHistoryRecord]:
+        """Fetch and decode CMD_QUERY_OFFLINE_HISTORY (0x4446) records from the scale."""
+        raw_pages = await self.query_offline_history_raw(
+            since_epoch=since_epoch,
+            max_pages=max_pages,
+        )
+        records: list[OfflineHistoryRecord] = []
+        for raw in raw_pages:
+            _, _, items = parse_offline_history_page(raw)
+            records.extend(items)
+        self.offline_history = records
+        if records:
+            _LOGGER.info("Loaded %d offline history records from scale", len(records))
+        else:
+            _LOGGER.debug("No offline history records on scale")
+        return records
 
     async def set_presets(
         self,

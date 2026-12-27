@@ -23,7 +23,12 @@ _PKG_DIR = str(Path(__file__).resolve().parent / "cosori_smartsync")
 if _PKG_DIR not in sys.path:
     sys.path.insert(0, _PKG_DIR)
 
-from scale_client import CosoriScaleClient, Measurement, discovered_mac_for
+from scale_client import (
+    CosoriScaleClient,
+    Measurement,
+    discovered_mac_for,
+    parse_offline_history_page,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -128,6 +133,20 @@ async def run(args: argparse.Namespace) -> int:
                 print(f"\nPage {idx} ({len(page_bytes)} bytes):")
                 print(f"  HEX  : {page_bytes.hex()}")
                 print(f"  ASCII: {ascii_view}")
+                try:
+                    _p, _tp, records = parse_offline_history_page(page_bytes)
+                    for rec in records:
+                        local_ts = rec.logged_at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                        nut = rec.nutrition
+                        print(
+                            f"  -> [#{rec.record_id}] {local_ts} | {rec.name} | "
+                            f"{rec.value:.1f} {rec.unit} ({rec.weight_g:.1f}g) | "
+                            f"{nut.calories_kcal:.1f} kcal, {nut.total_carbs_g:.1f}g c, "
+                            f"{nut.protein_g:.1f}g p, {nut.total_fat_g:.1f}g f, "
+                            f"{nut.sodium_mg / 400.0:.2f}g salt"
+                        )
+                except Exception as err:  # noqa: BLE001
+                    print(f"  (Could not decode records: {err})")
             if all(len(p) == 2 and p == b"\x01\x01" for p in pages):
                 print("\nHistory is empty (0101). To capture a real record:")
                 print("  1. Stop any connected bridge/HA add-on and wake the scale.")

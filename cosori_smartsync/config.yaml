@@ -1,6 +1,6 @@
 name: "Cosori SmartSync"
 description: "Two-way BLE bridge between the Cosori Smart Nutrition Scale and SparkyFitness"
-version: "0.2.11"
+version: "0.2.12"
 slug: "cosori_smartsync"
 url: "https://github.com/C0NN0RAD0/cosori-smartsync"
 arch:
@@ -55,6 +55,7 @@ schema:
   stale_reading_seconds: float(1.0,120.0)?
   tick_debounce_seconds: float(0.0,30.0)?
   reconnect_delay_seconds: float(1.0,60.0)?
+  auto_sync_offline_history: bool?
   web_password: password?
   auth_bypass_hosts: str?
   auth_bypass_hosts_only: bool?

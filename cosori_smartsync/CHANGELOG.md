@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.12
+- Decoded **offline weighing history (`0x4446`)** byte-for-byte from live hardware captures (`record_id`, `weight_g`, `name`, 11-nutrient totals, unix timestamp, unit code).
+- Added automatic querying on connect (`query_offline_history()`), persistent deduplication checkpoint (`/data/cosori_state.json` on HA, `.cosori_state.json` locally), and safe first-run behavior (pre-existing history stays visible for manual review instead of spamming SparkyFitness).
+- Added REST endpoints: `GET /history`, `POST /history/refresh`, `POST /history/sync`, `POST /history/{record_key}/log`, and `POST /history/{record_key}/dismiss`.
+- Added a **History** tab to the WebUI with live unsynced count (`History (N)`), **Reload History**, **Sync All**, and per-entry Log (`✓`) / Dismiss (`×`) buttons.
+- Added decoded record output to `test_hardware.py --probe-history`.
+
 ## 0.2.11
 - Added a **100% local, zero-CDN barcode scanner** to the WebUI (vendored `html5-qrcode` v2.3.8, Apache-2.0, served from `static/html5-qrcode.min.js`):
   - Live rear-camera scanning with native `BarcodeDetector` + ZXing fallback, 1D barcode scan box, torch toggle, audio beep/haptic feedback, and automatic cleanup on close/Escape/tab hide.

@@ -35,6 +35,7 @@ _DIRECT_OPTION_MAP: tuple[tuple[str, str], ...] = (
     ("stale_reading_seconds", "STALE_READING_SECONDS"),
     ("tick_debounce_seconds", "TICK_DEBOUNCE_SECONDS"),
     ("reconnect_delay_seconds", "RECONNECT_DELAY_SECONDS"),
+    ("auto_sync_offline_history", "AUTO_SYNC_OFFLINE_HISTORY"),
     ("scanner_device", "SCANNER_DEVICE"),
     ("scanner_grab", "SCANNER_GRAB"),
     ("web_password", "WEB_PASSWORD"),

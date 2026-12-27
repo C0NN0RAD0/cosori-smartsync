@@ -1,5 +1,6 @@
 # Local secrets & captures
 .env
+.cosori_state.json
 Cosori *.json
 Swagger UI sparkyfit docs.pdf
 json.json
