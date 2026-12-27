@@ -633,20 +633,23 @@ class CosoriScaleClient:
         *,
         timeout: float = 10.0,
         name_substring: str = "COSORI",
+        address: str | None = None,
     ) -> BLEDevice | None:
-        """Scan for a nearby Cosori nutrition scale by service UUID or name."""
-        devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
+        """Scan for a nearby Cosori nutrition scale and return as soon as it advertises."""
         needle = name_substring.lower()
         svc_lower = SERVICE_UUID.lower()
+        addr_lower = address.lower() if address else None
 
-        for dev, adv in devices.values():
-            uuids = [u.lower() for u in (adv.service_uuids or [])]
+        def _matches(dev: BLEDevice, adv: Any) -> bool:
+            if addr_lower is not None:
+                return (dev.address or "").lower() == addr_lower
+            uuids = [u.lower() for u in (getattr(adv, "service_uuids", None) or [])]
             if svc_lower in uuids:
-                return dev
-            name = (dev.name or adv.local_name or "").lower()
-            if needle and needle in name:
-                return dev
-        return None
+                return True
+            name = (dev.name or getattr(adv, "local_name", None) or "").lower()
+            return bool(needle and needle in name)
+
+        return await BleakScanner.find_device_by_filter(_matches, timeout=timeout)
 
     async def connect(self, *, timeout: float = 10.0) -> None:
         """Connect, subscribe to notifications, run VSV3 handshake, and init."""
@@ -779,7 +782,7 @@ class CosoriScaleClient:
         )
 
         self._active_profile = profile
-        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=3.0)
+        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=0.3)
         await self._push_food_context(profile, self.latest_weight_g or 0.0)
         self._ensure_nutrition_task()
         return profile
@@ -919,7 +922,7 @@ class CosoriScaleClient:
     async def _post_connect_init(self) -> None:
         # 1. Query initial status (weight, unit, stable)
         try:
-            status = await self.request(CMD_QUERY_STATUS, timeout=3.0)
+            status = await self.request(CMD_QUERY_STATUS, timeout=1.5)
             if len(status) >= 7:
                 self._apply_measurement(parse_measurement(status[:7]))
         except CosoriScaleError:
@@ -933,14 +936,14 @@ class CosoriScaleClient:
                 CMD_SET_TIME,
                 ts_payload,
                 response_optional=True,
-                timeout=3.0,
+                timeout=1.5,
             )
         except CosoriScaleError:
             _LOGGER.debug("0xA081 time sync failed", exc_info=True)
 
         # 3. Query battery level
         try:
-            bat = await self.request(CMD_QUERY_BATTERY, timeout=3.0)
+            bat = await self.request(CMD_QUERY_BATTERY, timeout=1.5)
             if bat:
                 self.battery_percent = bat[0]
         except CosoriScaleError:

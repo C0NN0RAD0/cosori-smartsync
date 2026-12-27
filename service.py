@@ -366,35 +366,37 @@ class BridgeOrchestrator:
     async def _scale_connection_loop(self) -> None:
         while self._running:
             try:
-                if self.scale is None:
-                    target: Any = self.config.cosori_address
-                    if target is None:
-                        _LOGGER.debug("Scanning for Cosori scale...")
-                        target = await CosoriScaleClient.discover(timeout=8.0)
-                        if target is None:
-                            await asyncio.sleep(self.config.reconnect_delay_seconds)
-                            continue
+                if self.scale is None or not self.scale.connected:
+                    _LOGGER.debug("Waiting for Cosori scale advertisement...")
+                    device = await CosoriScaleClient.discover(
+                        timeout=15.0,
+                        address=self.config.cosori_address,
+                    )
+                    if device is None:
+                        continue
                     self.scale = CosoriScaleClient(
-                        target,
+                        device,
                         mac_address=self.config.cosori_mac,
                         on_tick_confirm=self.handle_tick_confirm,
                         on_disconnect=self._on_scale_disconnect,
                     )
-
-                if not self.scale.connected:
                     self._disconnect_event.clear()
-                    await self.scale.connect(timeout=12.0)
+                    await self.scale.connect(timeout=10.0)
                     _LOGGER.info("Connected to Cosori scale")
                     if self.active_food is not None:
                         await self._push_food_to_scale(self.active_food)
 
                 await self._disconnect_event.wait()
+                # Clear scale so we wait passively for its wake advertisement
+                # instead of hammering connect() while it is asleep.
+                self.scale = None
             except asyncio.CancelledError:
                 break
             except Exception as err:  # noqa: BLE001
+                detail = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
                 _LOGGER.warning(
-                    "Scale loop error (%s); retrying in %.1fs",
-                    err,
+                    "Scale reconnect failed (%s); retrying in %.1fs",
+                    detail,
                     self.config.reconnect_delay_seconds,
                 )
                 self.scale = None
