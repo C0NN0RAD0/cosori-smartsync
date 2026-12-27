@@ -86,6 +86,60 @@ WEIGHT_UNIT_CODES: dict[int, str] = {
     0x0204: "fl oz milk",
 }
 
+UNIT_BITMASK_BITS: dict[str, int] = {
+    "oz": 0x01,
+    "lb:oz": 0x02,
+    "g": 0x04,
+    "mL water": 0x08,
+    "mL milk": 0x10,
+    "fl oz water": 0x20,
+    "fl oz milk": 0x40,
+}
+ALL_UNITS_MASK = 0x007F
+
+_UNIT_ALIASES: dict[str, str] = {
+    "oz": "oz",
+    "lb:oz": "lb:oz",
+    "lb": "lb:oz",
+    "lbs": "lb:oz",
+    "g": "g",
+    "grams": "g",
+    "ml": "mL water",
+    "ml water": "mL water",
+    "ml milk": "mL milk",
+    "fl oz": "fl oz water",
+    "floz": "fl oz water",
+    "fl oz water": "fl oz water",
+    "fl oz milk": "fl oz milk",
+}
+_UNIT_NAME_TO_CODE: dict[str, int] = {name: code for code, name in WEIGHT_UNIT_CODES.items()}
+
+
+def encode_standby_seconds(seconds: int) -> bytes:
+    """Encode CMD_SET_STANDBY (0xA104) auto-sleep timer in seconds (30..1800)."""
+    val = int(seconds)
+    if val < 30 or val > 1800:
+        raise ValueError(f"Standby timeout must be 30..1800 seconds (got {seconds})")
+    return val.to_bytes(2, "little")
+
+
+def encode_unit_config(unit_mask: int) -> bytes:
+    """Encode CMD_SET_UNIT_CONFIG (0x4102) enabled unit bitmask (1..0x007F)."""
+    val = int(unit_mask)
+    if val < 1 or val > ALL_UNITS_MASK:
+        raise ValueError(f"Unit bitmask must be 1..0x{ALL_UNITS_MASK:04X} (got {unit_mask!r})")
+    return val.to_bytes(2, "little")
+
+
+def encode_unit_code(unit: str) -> tuple[str, bytes]:
+    """Resolve a unit name/alias and encode its 2-byte CMD_UNIT_REPORT (0xA182) payload."""
+    key = (unit or "").strip().lower()
+    canonical = _UNIT_ALIASES.get(key)
+    if canonical is None:
+        supported = ", ".join(UNIT_BITMASK_BITS.keys())
+        raise ValueError(f"Unsupported unit {unit!r}. Choose one of: {supported}")
+    return canonical, _UNIT_NAME_TO_CODE[canonical].to_bytes(2, "little")
+
 NUTRIENT_ORDER: tuple[str, ...] = (
     "calories_kcal",
     "protein_g",
@@ -862,6 +916,7 @@ class CosoriScaleClient:
         self.latest_unit: str | None = None
         self.last_updated: dt.datetime | None = None
         self.battery_percent: int | None = None
+        self.standby_seconds: int | None = None
         self.presets: list[ScalePreset] = []
         self.offline_history: list[OfflineHistoryRecord] = []
         self.active_preset_index: int | None = None
@@ -1437,6 +1492,54 @@ class CosoriScaleClient:
         self.active_preset_index = None
         _LOGGER.info("Saved %d presets to Cosori scale", len(normalized))
         return normalized
+
+    async def set_standby_seconds(self, seconds: int) -> int:
+        """Configure the scale's auto-sleep timeout via CMD_SET_STANDBY (0xA104)."""
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+        payload = encode_standby_seconds(seconds)
+        await self.request(
+            CMD_SET_STANDBY,
+            payload,
+            timeout=2.0,
+            max_chunk_size=20,
+            inter_chunk_delay=0.005,
+        )
+        self.standby_seconds = int(seconds)
+        _LOGGER.info("Set Cosori standby timeout to %ds", self.standby_seconds)
+        return self.standby_seconds
+
+    async def set_unit_config(self, unit_mask: int = ALL_UNITS_MASK) -> int:
+        """Configure enabled scale display units via CMD_SET_UNIT_CONFIG (0x4102)."""
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+        payload = encode_unit_config(unit_mask)
+        await self.request(
+            CMD_SET_UNIT_CONFIG,
+            payload,
+            timeout=2.0,
+            max_chunk_size=20,
+            inter_chunk_delay=0.005,
+        )
+        _LOGGER.info("Set Cosori unit bitmask to 0x%04X", int(unit_mask))
+        return int(unit_mask)
+
+    async def set_unit(self, unit: str) -> str:
+        """Switch the scale's active display unit via CMD_UNIT_REPORT (0xA182)."""
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+        canonical, payload = encode_unit_code(unit)
+        await self.request(
+            CMD_UNIT_REPORT,
+            payload,
+            response_optional=True,
+            timeout=1.5,
+            max_chunk_size=20,
+            inter_chunk_delay=0.005,
+        )
+        self.latest_unit = canonical
+        _LOGGER.info("Switched Cosori display unit to %s", canonical)
+        return canonical
 
     def _build_outbound_frame(
         self,

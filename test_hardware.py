@@ -56,6 +56,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Unix timestamp filter for --probe-history (default: 0 = all).",
     )
+    parser.add_argument(
+        "--standby",
+        type=int,
+        default=None,
+        help="Set scale auto-sleep timeout in seconds (30..1800) via 0xA104.",
+    )
+    parser.add_argument(
+        "--unit",
+        default=None,
+        help="Switch scale display unit (g, oz, lb:oz, mL water, mL milk) via 0xA182.",
+    )
     parser.add_argument("--name", default="Test Food", help="Food label shown on scale.")
     parser.add_argument("--calories", type=float, default=200.0, help="kcal per 100g.")
     parser.add_argument("--carbs", type=float, default=20.0, help="Carbs (g) per 100g.")
@@ -121,6 +132,16 @@ async def run(args: argparse.Namespace) -> int:
         if client.presets:
             names = ", ".join(f"[{p.slot_id}] {p.name}" for p in client.presets)
             print(f"Scale presets ({len(client.presets)}): {names}")
+
+        if args.standby is not None:
+            applied = await client.set_standby_seconds(args.standby)
+            print(f"Set standby auto-sleep timeout to {applied}s")
+        if args.unit is not None:
+            applied_unit = await client.set_unit(args.unit)
+            print(f"Switched scale display unit to {applied_unit}")
+        if (args.standby is not None or args.unit is not None) and not args.probe_history:
+            await asyncio.sleep(0.2)
+            return 0
 
         if args.probe_history:
             print(f"\nQuerying offline history (0x4446, since_epoch={args.since_epoch})...")

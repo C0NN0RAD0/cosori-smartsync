@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+- Added **Family / Multi-User Profiles** (`profiles.py`): configure multiple SparkyFitness users (separate API keys kept strictly server-side via `PROFILES_JSON` / `PROFILES_FILE` or HA `profiles`), switch via WebUI pills, Home Assistant MQTT `select` entity (**Active Profile**), or scanning a printable **Code 128B profile sticker** (`GET /profiles/cards`, `PROFILE:<id>`), with optional `PROFILE_AUTO_REVERT_MINUTES` idle revert.
+- Added **Scale Hardware Controls** decoded from live captures:
+  - Auto-sleep timeout (`CMD_SET_STANDBY` / `0xA104`, 30–1800s) via `POST /scale/standby`, `SCALE_STANDBY_SECONDS`, and `test_hardware.py --standby`.
+  - Display unit switching (`0xA182`) and enabled unit bitmask (`0x4102`) via `POST /scale/unit`, `POST /scale/unit-config`, and `test_hardware.py --unit`.
+  - Compact `⚙` scale settings drawer in the WebUI weight card.
+- Added **GitHub Actions CI & Multi-Arch GHCR Container Publishing** (`.github/workflows/ci.yml` and `.github/workflows/build-ha-app.yml`) for `amd64`, `aarch64`, and `armv7` images.
+
 ## 0.2.12
 - Decoded **offline weighing history (`0x4446`)** byte-for-byte from live hardware captures (`record_id`, `weight_g`, `name`, 11-nutrient totals, unix timestamp, unit code).
 - Added automatic querying on connect (`query_offline_history()`), persistent deduplication checkpoint (`/data/cosori_state.json` on HA, `.cosori_state.json` locally), and safe first-run behavior (pre-existing history stays visible for manual review instead of spamming SparkyFitness).

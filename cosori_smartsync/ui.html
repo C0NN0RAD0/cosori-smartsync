@@ -209,6 +209,39 @@
       background: transparent; border: 1px solid var(--border); color: var(--muted); cursor: pointer;
     }
     .tab-btn.active { background: var(--card-2); color: var(--text); border-color: var(--accent); }
+    .profile-bar {
+      display: none; gap: 6px; align-items: center; overflow-x: auto;
+      padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--border);
+    }
+    .profile-bar.show { display: flex; }
+    .profile-pill {
+      flex: 0 0 auto; min-height: 30px; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+      font-size: 12px; font-weight: 700; cursor: pointer; text-decoration: none;
+      display: inline-flex; align-items: center;
+    }
+    .profile-pill.active {
+      background: rgba(34,197,94,0.16); color: var(--green);
+      border-color: rgba(34,197,94,0.55);
+    }
+    .scale-settings {
+      display: none; margin-top: 10px; padding-top: 10px;
+      border-top: 1px solid var(--border); flex-direction: column; gap: 8px;
+    }
+    .scale-settings.show { display: flex; }
+    .setting-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .setting-label {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      color: var(--muted); min-width: 58px;
+    }
+    .setting-chip {
+      font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .setting-chip.active {
+      background: rgba(56,189,248,0.16); color: var(--accent);
+      border-color: rgba(56,189,248,0.6);
+    }
   </style>
 </head>
 <body>
@@ -230,7 +263,27 @@
         <div>
           <span id="weightVal" class="weight-val">0.0</span><span id="weightUnit" class="weight-unit">g</span>
         </div>
-        <span id="stableBadge" class="stable-badge">offline</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span id="stableBadge" class="stable-badge">offline</span>
+          <button id="scaleSettingsBtn" class="btn-ghost" type="button" title="Scale settings" aria-label="Scale settings">⚙</button>
+        </div>
+      </div>
+      <div id="scaleSettingsPanel" class="scale-settings">
+        <div class="setting-row" id="unitRow">
+          <span class="setting-label">Unit</span>
+          <button type="button" class="setting-chip" data-unit="g">g</button>
+          <button type="button" class="setting-chip" data-unit="oz">oz</button>
+          <button type="button" class="setting-chip" data-unit="lb:oz">lb:oz</button>
+          <button type="button" class="setting-chip" data-unit="mL water">mL</button>
+          <button type="button" class="setting-chip" data-unit="mL milk">milk</button>
+        </div>
+        <div class="setting-row" id="standbyRow">
+          <span class="setting-label">Sleep</span>
+          <button type="button" class="setting-chip" data-standby="120">2m</button>
+          <button type="button" class="setting-chip" data-standby="180">3m</button>
+          <button type="button" class="setting-chip" data-standby="300">5m</button>
+          <button type="button" class="setting-chip" data-standby="600">10m</button>
+        </div>
       </div>
     </section>
 
@@ -254,6 +307,7 @@
     </section>
 
     <section class="card">
+      <div id="profileBar" class="profile-bar"></div>
       <div class="meals" id="mealPills">
         <button type="button" class="meal-btn active" data-meal="">Auto</button>
         <button type="button" class="meal-btn" data-meal="Breakfast">Breakfast</button>
@@ -361,6 +415,8 @@
       torchOn: false,
       wedgeBuf: "",
       wedgeLastAt: 0,
+      profilesKey: "",
+      activeProfileId: null,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -480,6 +536,14 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ barcode: code, ...optionalBodyFields() }),
         });
+        if (res.status === "profile_switched" && res.profile) {
+          showToast(`Switched profile to ${res.profile.name}`, "ok");
+          $("queryInput").value = "";
+          $("resultsCard").style.display = "none";
+          loadQuickFoods();
+          pollStatus();
+          return;
+        }
         const where = res.pushed_to_scale ? "pushed to scale" : "queued for scale";
         showToast(`${res.food.name} (${res.food.source}) — ${where}`, "ok");
         $("queryInput").value = "";
@@ -487,6 +551,74 @@
         pollStatus();
       } catch (err) {
         showToast(`Scan failed: ${err.message}`, "err");
+      }
+    }
+
+    function renderProfileBar(profiles, activeProfile) {
+      const bar = $("profileBar");
+      if (!Array.isArray(profiles) || profiles.length < 2) {
+        bar.className = "profile-bar";
+        bar.innerHTML = "";
+        state.profilesKey = "";
+        state.activeProfileId = null;
+        return;
+      }
+      const activeId = activeProfile ? activeProfile.id : profiles[0].id;
+      const key = JSON.stringify([profiles.map((p) => [p.id, p.name]), activeId]);
+      if (key === state.profilesKey) return;
+      state.profilesKey = key;
+      state.activeProfileId = activeId;
+      bar.className = "profile-bar show";
+      bar.innerHTML = profiles.map((p) => {
+        const cls = p.id === activeId ? "profile-pill active" : "profile-pill";
+        return `<button type="button" class="${cls}" data-profile="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`;
+      }).join("") + `<a class="profile-pill" href="profiles/cards" target="_blank" rel="noopener">Print Cards</a>`;
+
+      bar.querySelectorAll("button[data-profile]").forEach((btn) => {
+        btn.addEventListener("click", () => switchProfile(btn.dataset.profile));
+      });
+    }
+
+    async function switchProfile(profileId) {
+      try {
+        const res = await apiJson("profiles/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profile: profileId }),
+        });
+        showToast(`Switched profile to ${res.profile.name}`, "ok");
+        loadQuickFoods();
+        pollStatus();
+      } catch (err) {
+        showToast(`Profile switch failed: ${err.message}`, "err");
+      }
+    }
+
+    async function setScaleUnit(unit) {
+      try {
+        const res = await apiJson("scale/unit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ unit }),
+        });
+        showToast(`Scale unit set to ${res.unit}`, "ok");
+        pollStatus();
+      } catch (err) {
+        showToast(`Unit change failed: ${err.message}`, "err");
+      }
+    }
+
+    async function setScaleStandby(seconds) {
+      try {
+        const res = await apiJson("scale/standby", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seconds }),
+        });
+        showToast(`Scale sleep set to ${Math.round(res.standby_seconds / 60)}m`, "ok");
+        pollStatus();
+      } catch (err) {
+        showToast(`Sleep timer failed: ${err.message}`, "err");
       }
     }
 
@@ -844,6 +976,13 @@
         const w = sc.latest_weight_g;
         $("weightVal").textContent = w != null ? fmt(w, 1) : "—";
         $("weightUnit").textContent = sc.latest_unit || "g";
+        $("unitRow").querySelectorAll(".setting-chip").forEach((b) => {
+          b.className = b.dataset.unit === sc.latest_unit ? "setting-chip active" : "setting-chip";
+        });
+        $("standbyRow").querySelectorAll(".setting-chip").forEach((b) => {
+          b.className = Number(b.dataset.standby) === sc.standby_seconds ? "setting-chip active" : "setting-chip";
+        });
+        renderProfileBar(s.profiles, s.active_profile);
         const sb = $("stableBadge");
         if (!sc.connected) {
           sb.textContent = "offline";
@@ -1116,6 +1255,15 @@
     $("logoutBtn").addEventListener("click", async () => {
       await fetch("auth/logout", { method: "POST" });
       window.location.reload();
+    });
+    $("scaleSettingsBtn").addEventListener("click", () => {
+      $("scaleSettingsPanel").classList.toggle("show");
+    });
+    $("unitRow").querySelectorAll(".setting-chip").forEach((btn) => {
+      btn.addEventListener("click", () => setScaleUnit(btn.dataset.unit));
+    });
+    $("standbyRow").querySelectorAll(".setting-chip").forEach((btn) => {
+      btn.addEventListener("click", () => setScaleStandby(Number(btn.dataset.standby)));
     });
     $("cameraBtn").addEventListener("click", openScanner);
     $("closeScannerBtn").addEventListener("click", () => closeScanner());

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r cosori_smartsync/requirements.txt pyyaml pytest pytest-asyncio
+
+      - name: Syntax check
+        run: python -m py_compile service.py test_hardware.py cosori_smartsync/*.py
+
+      - name: Validate manifests
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          repo = yaml.safe_load(Path("repository.yaml").read_text(encoding="utf-8"))
+          assert repo["name"] and repo["url"].startswith("https://github.com/")
+
+          config = yaml.safe_load(Path("cosori_smartsync/config.yaml").read_text(encoding="utf-8"))
+          for key in ("name", "version", "slug", "arch", "options", "schema", "services"):
+              assert key in config, f"Missing {key} in config.yaml"
+          assert set(config["options"]).issubset(set(config["schema"]))
+
+          trans = yaml.safe_load(Path("cosori_smartsync/translations/en.yaml").read_text(encoding="utf-8"))
+          for key in config["schema"]:
+              assert key in trans["configuration"], f"Missing translation for {key}"
+
+          compose = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))
+          assert "cosori-smartsync" in compose["services"]
+          print(f"Manifests OK (version {config['version']})")
+          PY
+
+      - name: Run pytest (when tests/ is present)
+        run: |
+          if [ -d tests ]; then
+            pytest -v
+          else
+            echo "tests/ is gitignored; skipping pytest in CI"
+          fi

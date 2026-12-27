@@ -13,6 +13,7 @@ Also runs:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import datetime as dt
@@ -31,7 +32,14 @@ from pydantic import BaseModel, Field
 
 from auth import LOGIN_HTML, AuthConfig, AuthManager
 from mqtt_bridge import MqttBridge, MqttConfig
+from profiles import (
+    UserProfile,
+    load_profiles,
+    match_profile_barcode,
+    render_profile_cards_html,
+)
 from scale_client import (
+    ALL_UNITS_MASK,
     CosoriNotConnectedError,
     CosoriScaleClient,
     CosoriScaleError,
@@ -39,6 +47,7 @@ from scale_client import (
     NutritionValues,
     OfflineHistoryRecord,
     ScalePreset,
+    UNIT_BITMASK_BITS,
 )
 from scanner import EvdevScanner, ScannerConfig
 from sparky_client import SparkyClient, SparkyError, SparkyFood
@@ -81,6 +90,8 @@ class BridgeConfig:
     stale_reading_seconds: float = 10.0
     tick_debounce_seconds: float = 2.0
     reconnect_delay_seconds: float = 3.0
+    scale_standby_seconds: int | None = None
+    profile_auto_revert_minutes: float = 0.0
     auto_sync_offline_history: bool = True
     state_file: str | None = None
     enable_stdin: bool = True
@@ -90,6 +101,8 @@ class BridgeConfig:
     @classmethod
     def from_env(cls) -> BridgeConfig:
         load_dotenv()
+        standby_raw = os.environ.get("SCALE_STANDBY_SECONDS", "").strip()
+        standby_val = int(standby_raw) if standby_raw else None
         return cls(
             sparky_url=os.environ.get("SPARKY_URL", "").strip(),
             sparky_token=os.environ.get("SPARKY_TOKEN", "").strip(),
@@ -110,6 +123,10 @@ class BridgeConfig:
             stale_reading_seconds=float(os.environ.get("STALE_READING_SECONDS", "10.0")),
             tick_debounce_seconds=float(os.environ.get("TICK_DEBOUNCE_SECONDS", "2.0")),
             reconnect_delay_seconds=float(os.environ.get("RECONNECT_DELAY_SECONDS", "3.0")),
+            scale_standby_seconds=standby_val,
+            profile_auto_revert_minutes=float(
+                os.environ.get("PROFILE_AUTO_REVERT_MINUTES", "0") or "0"
+            ),
             auto_sync_offline_history=_parse_bool(
                 os.environ.get("AUTO_SYNC_OFFLINE_HISTORY"),
                 True,
@@ -161,6 +178,7 @@ class BridgeOrchestrator:
         scale: CosoriScaleClient | Any | None = None,
         mqtt: MqttBridge | None = None,
         scanner: EvdevScanner | None = None,
+        profiles: Sequence[UserProfile] | None = None,
         auto_connect: bool = True,
     ) -> None:
         self.sparky = sparky
@@ -170,11 +188,19 @@ class BridgeOrchestrator:
         self.scanner = scanner
         self._auto_connect = auto_connect
 
+        self._profiles: list[UserProfile] = list(profiles) if profiles is not None else []
+        self._profile_clients: dict[str, SparkyClient] = {}
+        self._default_profile_id: str | None = self._profiles[0].id if self._profiles else None
+        self._active_profile_id: str | None = self._default_profile_id
+        self._profile_last_activity_mono: float = time.monotonic()
+
         if self.mqtt is not None:
             self.mqtt.set_handlers(
                 on_scan=self.handle_barcode,
                 on_select=self.select_food,
                 on_clear=self.clear_active_food,
+                on_profile=self.select_profile,
+                profile_names=[p.name for p in self._profiles],
             )
         if self.scanner is not None:
             self.scanner.set_handler(self._handle_scanner_barcode)
@@ -233,7 +259,149 @@ class BridgeOrchestrator:
         if self.mqtt is not None:
             await self.mqtt.stop()
 
+        closed: set[int] = {id(self.sparky)}
+        for client in self._profile_clients.values():
+            if id(client) not in closed:
+                closed.add(id(client))
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    _LOGGER.debug("Error closing profile SparkyClient", exc_info=True)
         await self.sparky.close()
+
+    # ------------------------------------------------------------------
+    # Multi-User Household Profiles
+    # ------------------------------------------------------------------
+    def _check_profile_auto_revert(self) -> None:
+        minutes = self.config.profile_auto_revert_minutes
+        if (
+            minutes <= 0
+            or self._default_profile_id is None
+            or self._active_profile_id == self._default_profile_id
+        ):
+            return
+        if (time.monotonic() - self._profile_last_activity_mono) >= (minutes * 60.0):
+            self._active_profile_id = self._default_profile_id
+            default_prof = self._profiles[0] if self._profiles else None
+            if default_prof is not None:
+                _LOGGER.info(
+                    "Auto-reverted active profile to %r after %.1f min idle",
+                    default_prof.name,
+                    minutes,
+                )
+                if self.mqtt is not None:
+                    self.mqtt.publish_active_profile(default_prof.name)
+
+    def get_profiles(self) -> list[UserProfile]:
+        return list(self._profiles)
+
+    def active_profile(self) -> UserProfile | None:
+        self._check_profile_auto_revert()
+        if not self._profiles or self._active_profile_id is None:
+            return None
+        return next((p for p in self._profiles if p.id == self._active_profile_id), None)
+
+    def _active_sparky(self) -> SparkyClient:
+        prof = self.active_profile()
+        if prof is None:
+            return self.sparky
+        if (
+            prof.sparky_token == self.sparky.token
+            and (prof.sparky_url is None or prof.sparky_url.rstrip("/") == self.config.sparky_url.rstrip("/"))
+        ):
+            return self.sparky
+        client = self._profile_clients.get(prof.id)
+        if client is None:
+            client = SparkyClient(
+                base_url=prof.sparky_url or self.config.sparky_url,
+                token=prof.sparky_token,
+                verify_ssl=self.config.sparky_verify_ssl,
+                barcode_provider_id=self.config.sparky_barcode_provider_id,
+            )
+            self._profile_clients[prof.id] = client
+        return client
+
+    def _touch_profile_activity(self) -> None:
+        self._profile_last_activity_mono = time.monotonic()
+
+    def _default_meal_type(self) -> str:
+        prof = self.active_profile()
+        if prof and prof.default_meal_type:
+            if prof.default_meal_type.lower() == "auto":
+                return infer_meal_type()
+            return prof.default_meal_type
+        if self.config.default_meal_type.lower() == "auto":
+            return infer_meal_type()
+        return self.config.default_meal_type
+
+    def _default_entry_note(self) -> str | None:
+        prof = self.active_profile()
+        if prof and prof.entry_note is not None:
+            return prof.entry_note or None
+        return self.config.entry_note or None
+
+    async def select_profile(self, identifier: str) -> dict[str, Any]:
+        """Switch active household profile by ID, display name, or barcode."""
+        clean = (identifier or "").strip().strip('"').strip("'").strip()
+        if not clean:
+            raise ValueError("Profile identifier cannot be empty")
+        lowered = clean.lower()
+        match = next(
+            (
+                p
+                for p in self._profiles
+                if lowered in (p.id.lower(), p.name.lower(), p.effective_code.lower())
+            ),
+            None,
+        )
+        if match is None:
+            return {"status": "not_found", "profile": clean}
+        self._active_profile_id = match.id
+        self._touch_profile_activity()
+        if self.mqtt is not None:
+            self.mqtt.publish_active_profile(match.name)
+        result = {
+            "status": "profile_switched",
+            "profile": match.summary(),
+        }
+        self.last_event = result
+        _LOGGER.info("Switched active profile to %r (%s)", match.name, match.id)
+        return result
+
+    # ------------------------------------------------------------------
+    # Scale Hardware Settings (0xA104 / 0x4102 / 0xA182)
+    # ------------------------------------------------------------------
+    async def set_scale_standby(self, seconds: int) -> dict[str, Any]:
+        scale = self._require_connected_scale()
+        applied = await scale.set_standby_seconds(seconds)
+        return {"status": "ok", "standby_seconds": applied}
+
+    async def set_scale_unit(self, unit: str) -> dict[str, Any]:
+        scale = self._require_connected_scale()
+        applied = await scale.set_unit(unit)
+        return {"status": "ok", "unit": applied}
+
+    async def set_scale_unit_config(
+        self,
+        *,
+        mask: int | None = None,
+        units: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        scale = self._require_connected_scale()
+        if mask is not None:
+            unit_mask = int(mask)
+        elif units is not None:
+            unit_mask = 0
+            lookup = {k.lower(): v for k, v in UNIT_BITMASK_BITS.items()}
+            for name in units:
+                bit = lookup.get((name or "").strip().lower())
+                if bit is None:
+                    raise ValueError(f"Unsupported unit {name!r}")
+                unit_mask |= bit
+        else:
+            unit_mask = ALL_UNITS_MASK
+        applied = await scale.set_unit_config(unit_mask)
+        return {"status": "ok", "unit_mask": applied}
 
     async def _activate_food(
         self,
@@ -241,11 +409,8 @@ class BridgeOrchestrator:
         meal_type: str | None = None,
         notes: str | None = None,
     ) -> dict[str, Any]:
-        resolved_meal = meal_type or (
-            infer_meal_type()
-            if self.config.default_meal_type.lower() == "auto"
-            else self.config.default_meal_type
-        )
+        resolved_meal = meal_type or self._default_meal_type()
+        self._touch_profile_activity()
         self.active_food = food
         self.active_meal_type = resolved_meal
         self.active_notes = notes
@@ -298,7 +463,12 @@ class BridgeOrchestrator:
         if not clean_barcode:
             raise ValueError("Barcode cannot be empty")
 
-        food = await self.sparky.lookup_barcode(clean_barcode)
+        matched_profile = match_profile_barcode(clean_barcode, self._profiles)
+        if matched_profile is not None:
+            return await self.select_profile(matched_profile.id)
+
+        self._touch_profile_activity()
+        food = await self._active_sparky().lookup_barcode(clean_barcode)
         if food is None:
             result = {"status": "not_found", "barcode": clean_barcode}
             self.last_event = result
@@ -319,7 +489,8 @@ class BridgeOrchestrator:
         if not clean_id:
             raise ValueError("food_id cannot be empty")
 
-        food = await self.sparky.get_food_by_id(clean_id)
+        self._touch_profile_activity()
+        food = await self._active_sparky().get_food_by_id(clean_id)
         if food is None:
             result = {"status": "not_found", "food_id": clean_id}
             self.last_event = result
@@ -333,12 +504,12 @@ class BridgeOrchestrator:
         clean = (query or "").strip()
         if not clean:
             raise ValueError("Search query cannot be empty")
-        foods = await self.sparky.search_foods(clean, limit=limit)
+        foods = await self._active_sparky().search_foods(clean, limit=limit)
         return [f.summary() for f in foods]
 
     async def get_quick_foods(self, *, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
         """Return recent and top foods from SparkyFitness as compact summaries."""
-        data = await self.sparky.get_recent_and_top_foods(limit=limit)
+        data = await self._active_sparky().get_recent_and_top_foods(limit=limit)
         return {
             "recent": [f.summary() for f in data.get("recent", [])],
             "top": [f.summary() for f in data.get("top", [])],
@@ -456,7 +627,7 @@ class BridgeOrchestrator:
     async def sync_top_presets(self, *, limit: int = 6) -> dict[str, Any]:
         """Push top (topped up with recent) SparkyFitness foods to scale preset slots."""
         scale = self._require_connected_scale()
-        data = await self.sparky.get_recent_and_top_foods(limit=limit)
+        data = await self._active_sparky().get_recent_and_top_foods(limit=limit)
         picked: list[SparkyFood] = []
         seen: set[str] = set()
         for food in [*(data.get("top") or []), *(data.get("recent") or [])]:
@@ -490,7 +661,8 @@ class BridgeOrchestrator:
         clean_id = (food_id or "").strip()
         if not clean_id:
             raise ValueError("food_id cannot be empty")
-        food = await self.sparky.get_food_by_id(clean_id)
+        self._touch_profile_activity()
+        food = await self._active_sparky().get_food_by_id(clean_id)
         if food is None:
             return {"status": "not_found", "food_id": clean_id}
 
@@ -672,7 +844,7 @@ class BridgeOrchestrator:
 
     async def _match_sparky_food_by_name(self, name: str) -> SparkyFood | None:
         try:
-            candidates = await self.sparky.search_foods(name, limit=10)
+            candidates = await self._active_sparky().search_foods(name, limit=10)
             target = name.strip().lower()
             return next(
                 (c for c in candidates if c.food_id and c.name.strip().lower() == target),
@@ -715,7 +887,7 @@ class BridgeOrchestrator:
         )
 
         if self.config.dry_run:
-            payload = self.sparky.build_entry_payload(
+            payload = self._active_sparky().build_entry_payload(
                 fallback,
                 match.weight_g,
                 resolved_meal,
@@ -752,7 +924,7 @@ class BridgeOrchestrator:
                 match.name,
                 exact.food_id,
             )
-        entry = await self.sparky.log_entry(
+        entry = await self._active_sparky().log_entry(
             food_to_log,
             match.weight_g,
             resolved_meal,
@@ -922,11 +1094,12 @@ class BridgeOrchestrator:
         resolved_note = (
             self.active_notes
             if self.active_notes is not None
-            else (self.config.entry_note or None)
+            else self._default_entry_note()
         )
+        self._touch_profile_activity()
 
         if self.config.dry_run:
-            payload = self.sparky.build_entry_payload(
+            payload = self._active_sparky().build_entry_payload(
                 food,
                 final_weight_g,
                 meal_type,
@@ -968,7 +1141,7 @@ class BridgeOrchestrator:
                     )
                     food_to_log = exact
 
-            entry = await self.sparky.log_entry(
+            entry = await self._active_sparky().log_entry(
                 food_to_log,
                 final_weight_g,
                 meal_type,
@@ -1024,9 +1197,11 @@ class BridgeOrchestrator:
             "latest_unit": getattr(scale, "latest_unit", None) if scale else None,
             "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
             "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
+            "standby_seconds": getattr(scale, "standby_seconds", None) if scale else None,
             "presets": self.get_scale_presets(),
             "offline_history": self.get_offline_history(),
         }
+        active_prof = self.active_profile()
         active_scaled: dict[str, float] | None = None
         if self.active_food is not None:
             weight_g = max(0.0, float(scale_info["latest_weight_g"] or 0.0))
@@ -1056,6 +1231,9 @@ class BridgeOrchestrator:
             "active_food": self.active_food.summary() if self.active_food else None,
             "active_scaled": active_scaled,
             "active_meal_type": self.active_meal_type,
+            "profiles": [p.summary() for p in self._profiles],
+            "active_profile": active_prof.summary() if active_prof else None,
+            "profile_auto_revert_minutes": self.config.profile_auto_revert_minutes,
             "last_event": self.last_event,
         }
 
@@ -1122,12 +1300,20 @@ class BridgeOrchestrator:
                         self._cached_presets = list(new_scale.presets)
                     if getattr(new_scale, "offline_history", None) is not None:
                         self._cached_offline_history = list(new_scale.offline_history)
+                    if self.config.scale_standby_seconds is not None:
+                        try:
+                            await new_scale.set_standby_seconds(self.config.scale_standby_seconds)
+                        except CosoriScaleError as err:
+                            _LOGGER.warning("Could not apply standby timeout: %s", err)
                     await self._auto_sync_offline_history()
                     _LOGGER.info("Connected to Cosori scale")
                     if self.mqtt is not None:
                         self.mqtt.publish_scale_connected(True)
                         if new_scale.battery_percent is not None:
                             self.mqtt.publish_battery(new_scale.battery_percent)
+                        active_prof = self.active_profile()
+                        if active_prof is not None:
+                            self.mqtt.publish_active_profile(active_prof.name)
                     if self.active_food is not None:
                         await self._push_food_to_scale(self.active_food)
 
@@ -1247,6 +1433,23 @@ class LoginRequest(BaseModel):
     password: str = Field(..., description="Configured WEB_PASSWORD.")
 
 
+class ProfileSelectRequest(BaseModel):
+    profile: str = Field(..., min_length=1, description="Profile ID, name, or barcode code.")
+
+
+class ScaleStandbyRequest(BaseModel):
+    seconds: int = Field(..., ge=30, le=1800, description="Auto-sleep timeout in seconds.")
+
+
+class ScaleUnitRequest(BaseModel):
+    unit: str = Field(..., min_length=1, description="Display unit (e.g. 'g', 'oz', 'mL water').")
+
+
+class ScaleUnitConfigRequest(BaseModel):
+    mask: int | None = Field(default=None, ge=1, le=ALL_UNITS_MASK)
+    units: list[str] | None = Field(default=None)
+
+
 UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -1271,7 +1474,17 @@ def create_app(
         mqtt = MqttBridge(mqtt_cfg) if mqtt_cfg.enabled else None
         scanner_cfg = ScannerConfig.from_env()
         scanner = EvdevScanner(scanner_cfg) if scanner_cfg.enabled else None
-        orchestrator = BridgeOrchestrator(sparky, config, mqtt=mqtt, scanner=scanner)
+        profiles = load_profiles(
+            default_token=config.sparky_token,
+            default_url=config.sparky_url,
+        )
+        orchestrator = BridgeOrchestrator(
+            sparky,
+            config,
+            mqtt=mqtt,
+            scanner=scanner,
+            profiles=profiles,
+        )
         if auth is None:
             auth = AuthManager(AuthConfig.from_env())
     elif auth is None:
@@ -1287,7 +1500,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.12", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.3.0", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -1595,6 +1808,66 @@ def create_app(
     async def clear_food() -> dict[str, str]:
         await orchestrator.clear_active_food()
         return {"status": "cleared"}
+
+    @app.get("/profiles")
+    async def list_profiles() -> dict[str, Any]:
+        active = orchestrator.active_profile()
+        return {
+            "profiles": [p.summary() for p in orchestrator.get_profiles()],
+            "active_profile": active.summary() if active else None,
+            "auto_revert_minutes": orchestrator.config.profile_auto_revert_minutes,
+        }
+
+    @app.post("/profiles/select")
+    async def select_profile(body: ProfileSelectRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.select_profile(body.profile)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.get("/profiles/cards", response_class=HTMLResponse)
+    async def profile_cards() -> HTMLResponse:
+        html_page = render_profile_cards_html(orchestrator.get_profiles())
+        return HTMLResponse(content=html_page, headers={"Cache-Control": "no-store"})
+
+    @app.post("/scale/standby")
+    async def set_scale_standby(body: ScaleStandbyRequest) -> dict[str, Any]:
+        try:
+            return await orchestrator.set_scale_standby(body.seconds)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.post("/scale/unit")
+    async def set_scale_unit(body: ScaleUnitRequest) -> dict[str, Any]:
+        try:
+            return await orchestrator.set_scale_unit(body.unit)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.post("/scale/unit-config")
+    async def set_scale_unit_config(body: ScaleUnitConfigRequest) -> dict[str, Any]:
+        try:
+            return await orchestrator.set_scale_unit_config(
+                mask=body.mask,
+                units=body.units,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
 
     return app
 

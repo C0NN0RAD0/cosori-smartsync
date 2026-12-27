@@ -196,6 +196,12 @@ Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) 
 | `POST` | `/history/sync` | Log all unsynced offline weighings in chronological order |
 | `POST` | `/history/{record_key}/log` | Log a specific offline weighing with its original date/time (optional `meal_type`, `notes`) |
 | `POST` | `/history/{record_key}/dismiss` | Mark an offline weighing as dismissed without logging it |
+| `GET` | `/profiles` | List configured household profiles and active user (API keys omitted) |
+| `POST` | `/profiles/select` | `{"profile": "alice"}` — switch active SparkyFitness profile by ID, name, or code |
+| `GET` | `/profiles/cards` | Printable sheet of **Code 128B** profile barcode stickers (`PROFILE:<id>`) |
+| `POST` | `/scale/standby` | `{"seconds": 300}` — set scale auto-sleep timeout (`0xA104`, 30–1800s) |
+| `POST` | `/scale/unit` | `{"unit": "g"}` — switch display unit (`g`, `oz`, `lb:oz`, `mL water`, `mL milk`) |
+| `POST` | `/scale/unit-config` | `{"mask": 127}` or `{"units": ["g", "oz"]}` — set enabled unit bitmask (`0x4102`) |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
 | `POST` | `/auth/login` | `{"password": "..."}` — issue a signed 30-day `HttpOnly` session cookie |
 | `POST` | `/auth/logout` | Clear the session cookie |
@@ -228,6 +234,9 @@ All settings work via `.env` / environment variables in standalone mode, and map
 | `RECONNECT_DELAY_SECONDS` | `3.0` | Retry delay after BLE errors |
 | `AUTO_SYNC_OFFLINE_HISTORY` | `true` | Automatically log new offline preset weighings (`0x4446`) after initial checkpoint |
 | `STATE_FILE` | *(auto)* | Path for offline history deduplication state (`/data/cosori_state.json` in HA, `.cosori_state.json` locally) |
+| `SCALE_STANDBY_SECONDS` | *(unset)* | Optional auto-sleep timeout (`30..1800` s) pushed to the scale on connect |
+| `PROFILES_JSON` / `PROFILES_FILE` | *(unset)* | Optional household profiles (`[{"name": "Alice", "sparky_token": "..."}]`) |
+| `PROFILE_AUTO_REVERT_MINUTES` | `0` | Minutes idle before reverting to the default profile (`0` disables) |
 
 ### Barcode Input, HTTP & Security
 | Variable | Default | Description |

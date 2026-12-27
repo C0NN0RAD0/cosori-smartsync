@@ -8,7 +8,7 @@ is a safe no-op.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 import datetime as dt
 import json
@@ -67,6 +67,8 @@ class MqttConfig:
 def build_discovery_messages(
     prefix: str,
     discovery_prefix: str = "homeassistant",
+    *,
+    profile_names: Sequence[str] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Build Home Assistant MQTT Auto-Discovery payloads for the scale."""
     availability = {
@@ -81,7 +83,7 @@ def build_discovery_messages(
         "model": "CNS-R002S-S",
     }
 
-    return [
+    messages: list[tuple[str, dict[str, Any]]] = [
         (
             f"{discovery_prefix}/binary_sensor/{prefix}/connected/config",
             {
@@ -176,6 +178,25 @@ def build_discovery_messages(
         ),
     ]
 
+    if profile_names and len(profile_names) >= 2:
+        messages.append(
+            (
+                f"{discovery_prefix}/select/{prefix}/active_profile/config",
+                {
+                    "name": "Active Profile",
+                    "unique_id": f"{prefix}_active_profile",
+                    "command_topic": f"{prefix}/command/profile",
+                    "state_topic": f"{prefix}/profile/active",
+                    "options": list(profile_names),
+                    "icon": "mdi:account-switch",
+                    "device": device,
+                    **availability,
+                },
+            )
+        )
+
+    return messages
+
 
 class MqttBridge:
     """Resilient async MQTT client with Home Assistant auto-discovery."""
@@ -187,11 +208,15 @@ class MqttBridge:
         on_scan: Callable[..., Awaitable[Any]] | None = None,
         on_select: Callable[..., Awaitable[Any]] | None = None,
         on_clear: Callable[[], Awaitable[Any]] | None = None,
+        on_profile: Callable[[str], Awaitable[Any]] | None = None,
+        profile_names: Sequence[str] | None = None,
     ) -> None:
         self.config = config
         self._on_scan = on_scan
         self._on_select = on_select
         self._on_clear = on_clear
+        self._on_profile = on_profile
+        self._profile_names: list[str] = list(profile_names) if profile_names else []
 
         self._connected = False
         self._running = False
@@ -214,6 +239,8 @@ class MqttBridge:
         on_scan: Callable[..., Awaitable[Any]] | None = None,
         on_select: Callable[..., Awaitable[Any]] | None = None,
         on_clear: Callable[[], Awaitable[Any]] | None = None,
+        on_profile: Callable[[str], Awaitable[Any]] | None = None,
+        profile_names: Sequence[str] | None = None,
     ) -> None:
         if on_scan is not None:
             self._on_scan = on_scan
@@ -221,6 +248,10 @@ class MqttBridge:
             self._on_select = on_select
         if on_clear is not None:
             self._on_clear = on_clear
+        if on_profile is not None:
+            self._on_profile = on_profile
+        if profile_names is not None:
+            self._profile_names = list(profile_names)
 
     async def start(self) -> None:
         if not self.config.enabled:
@@ -304,6 +335,13 @@ class MqttBridge:
             retain=True,
         )
 
+    def publish_active_profile(self, profile_name: str) -> None:
+        self._enqueue(
+            f"{self.config.prefix}/profile/active",
+            str(profile_name),
+            retain=True,
+        )
+
     def publish_active_food(
         self,
         food_summary: dict[str, Any] | None,
@@ -374,6 +412,12 @@ class MqttBridge:
                 await self._on_clear()
             return
 
+        if topic == f"{base}/profile":
+            if not clean or self._on_profile is None:
+                return
+            await self._on_profile(self._unquote_scalar(clean))
+            return
+
         if topic == f"{base}/scan":
             if not clean or self._on_scan is None:
                 return
@@ -438,6 +482,7 @@ class MqttBridge:
                     for disc_topic, disc_payload in build_discovery_messages(
                         self.config.prefix,
                         self.config.discovery_prefix,
+                        profile_names=self._profile_names or None,
                     ):
                         await client.publish(disc_topic, json.dumps(disc_payload), retain=True)
 

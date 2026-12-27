@@ -35,6 +35,8 @@ _DIRECT_OPTION_MAP: tuple[tuple[str, str], ...] = (
     ("stale_reading_seconds", "STALE_READING_SECONDS"),
     ("tick_debounce_seconds", "TICK_DEBOUNCE_SECONDS"),
     ("reconnect_delay_seconds", "RECONNECT_DELAY_SECONDS"),
+    ("scale_standby_seconds", "SCALE_STANDBY_SECONDS"),
+    ("profile_auto_revert_minutes", "PROFILE_AUTO_REVERT_MINUTES"),
     ("auto_sync_offline_history", "AUTO_SYNC_OFFLINE_HISTORY"),
     ("scanner_device", "SCANNER_DEVICE"),
     ("scanner_grab", "SCANNER_GRAB"),
@@ -78,6 +80,9 @@ def apply_ha_options(
     for opt_key, env_key in _DIRECT_OPTION_MAP:
         if opt_key in options:
             _set(env_key, options[opt_key])
+
+    if isinstance(options.get("profiles"), list) and options["profiles"]:
+        _set("PROFILES_JSON", json.dumps(options["profiles"]))
 
     # Handle MQTT explicitly so mqtt_enabled=false overrides any stray env var
     mqtt_enabled = bool(options.get("mqtt_enabled", True))

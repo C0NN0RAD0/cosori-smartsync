@@ -1,5 +1,7 @@
 services:
   cosori-smartsync:
+    # Uncomment once GHCR package is public to pull prebuilt multi-arch images instead of building locally:
+    # image: ghcr.io/c0nn0rad0/cosori-smartsync:latest
     build: ./cosori_smartsync
     container_name: cosori-smartsync
     restart: unless-stopped

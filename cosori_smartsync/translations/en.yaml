@@ -68,9 +68,18 @@ configuration:
   reconnect_delay_seconds:
     name: BLE Reconnect Delay (s)
     description: Delay before retrying after a Bluetooth connection error (default 3.0).
+  scale_standby_seconds:
+    name: Scale Auto-Sleep Timeout (s)
+    description: Optional auto-sleep timeout pushed to the scale on connect (30–1800 seconds, e.g. 300 for 5 minutes).
+  profile_auto_revert_minutes:
+    name: Profile Auto-Revert (min)
+    description: Automatically switch back to the default user profile after this many idle minutes (0 disables auto-revert).
   auto_sync_offline_history:
     name: Auto-Sync Offline History
     description: Automatically log new preset weighings recorded while the scale was disconnected (existing history stays in the History tab for manual review on first run).
+  profiles:
+    name: Household User Profiles
+    description: Optional list of family members (name + SparkyFitness API key). Scan their printable Code 128 card (PROFILE:<id>) or tap their pill in the WebUI to switch accounts. API keys never leave the server.
   web_password:
     name: WebUI & API Password (Optional)
     description: Protect the WebUI and HTTP API with a password (leave blank to disable). Home Assistant Ingress is bypassed automatically.
