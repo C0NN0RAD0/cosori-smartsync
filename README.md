@@ -184,7 +184,10 @@ Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) 
 | `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name |
 | `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food |
 | `GET` | `/presets` | List built-in / saved quick-food presets read from the connected scale (`0x4443`) |
+| `POST` | `/presets/sync` | Push your top (and recent) SparkyFitness foods onto the scale preset slots (`0x4440`) |
+| `POST` | `/presets/add` | `{"food_id": "<uuid>"}` — pin a SparkyFitness food to the scale's preset slots |
 | `POST` | `/presets/{slot_id}` | Select a scale preset by slot ID (optional `meal_type`, `notes`) |
+| `DELETE` | `/presets/{slot_id}` | Remove a preset slot from the scale and rewrite remaining slots |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
 | `POST` | `/auth/login` | `{"password": "..."}` — issue a signed 30-day `HttpOnly` session cookie |
 | `POST` | `/auth/logout` | Clear the session cookie |
@@ -273,4 +276,4 @@ All settings work via `.env` / environment variables in standalone mode, and map
 
 - Custom GATT service `0xFFF0` (`0xFFF1` Notify, `0xFFF2` Write) with `0xA5` outer framing and additive complement checksum (`sum(frame) & 0xFF == 0xFF`).
 - Handshake: `0x4201` (16-bit Diffie-Hellman key exchange → `K1 = SHA256(str(shared) + "," + reversed_mac)[:16]`), followed by `0x4202` (AES-128-CBC/PKCS7 session IV bind).
-- Telemetry & control: `0xA187` (live weight/unit/stable), `0x444C` (foreground display mode), `0x4444` (UTF-8 name capped to 20 bytes + 11 × `uint24 LE` nutrients in tenths, sodium in mg, streamed at ~6.6 Hz in 20-byte chunks), `0x444A` (physical `SET`/tick, `LEFT`, `RIGHT` buttons).
+- Telemetry & control: `0xA187` (live weight/unit/stable), `0x444C` (foreground display mode), `0x4444` (UTF-8 name capped to 20 bytes + 11 × `uint24 LE` nutrients in tenths, sodium in mg, streamed at ~6.6 Hz in 20-byte chunks), `0x4443` / `0x4440` (read/write built-in quick-food preset pages in 20-byte chunks), `0x444A` (physical `SET`/tick, `LEFT`, `RIGHT` buttons).

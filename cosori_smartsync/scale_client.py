@@ -8,7 +8,7 @@ the standalone FastAPI bridge service or a Home Assistant integration.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 import datetime as dt
 import hashlib
@@ -53,6 +53,7 @@ MAX_FRAME_LEN = 8192
 CMD_KEY_NEGOTIATION = 0x4201
 CMD_BIND = 0x4202
 CMD_SET_UNIT_CONFIG = 0x4102
+CMD_SET_PRESETS = 0x4440
 CMD_QUERY_QUICK_FOOD = 0x4443
 CMD_QUERY_PRESETS = CMD_QUERY_QUICK_FOOD
 CMD_SET_FOOD_CONTEXT = 0x4444
@@ -458,22 +459,27 @@ def decode_nutrition(data: bytes) -> NutritionValues:
     return NutritionValues(**dict(zip(NUTRIENT_ORDER, values, strict=True)))
 
 
-def encode_food_context(name: str, nutrition: NutritionValues) -> bytes:
-    """Encode plaintext payload for CMD_SET_FOOD_CONTEXT (0x4444).
-
-    Truncates safely on UTF-8 character boundaries so the encoded name never
-    exceeds `_MAX_FOOD_NAME_LEN` (20) bytes.
-    """
-    raw = name.encode("utf-8")
-    if len(raw) > _MAX_FOOD_NAME_LEN:
-        raw = raw[:_MAX_FOOD_NAME_LEN]
-        # Drop any trailing incomplete multi-byte UTF-8 sequence
+def _truncate_utf8(text: str, max_bytes: int = _MAX_FOOD_NAME_LEN) -> bytes:
+    """Truncate text safely on UTF-8 character boundaries to <= max_bytes."""
+    raw = text.encode("utf-8")
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes]
         while raw:
             try:
                 raw.decode("utf-8")
                 break
             except UnicodeDecodeError:
                 raw = raw[:-1]
+    return raw
+
+
+def encode_food_context(name: str, nutrition: NutritionValues) -> bytes:
+    """Encode plaintext payload for CMD_SET_FOOD_CONTEXT (0x4444).
+
+    Truncates safely on UTF-8 character boundaries so the encoded name never
+    exceeds `_MAX_FOOD_NAME_LEN` (20) bytes.
+    """
+    raw = _truncate_utf8(name, _MAX_FOOD_NAME_LEN)
     return bytes([len(raw)]) + raw + encode_nutrition(nutrition)
 
 
@@ -628,6 +634,30 @@ def parse_presets_page(payload: bytes) -> tuple[int, int, list[ScalePreset]]:
             )
         )
     return page, total_pages, presets
+
+
+def encode_presets_page(
+    presets: Sequence[ScalePreset],
+    *,
+    page: int = 1,
+    total_pages: int = 1,
+) -> bytes:
+    """Encode a CMD_SET_PRESETS (0x4440) request page.
+
+    Wire format verified from live capture (`Cosori exp2.json`):
+      page (u8), total_pages (u8), count (u8), followed by `count` records of:
+        slot_id (u8), name_len (u8), name (UTF-8 <= 20B),
+        ref_weight_tenths (u24 LE), nutrition (11 x u24 LE in tenths = 33B).
+    """
+    out = bytearray((page & 0xFF, total_pages & 0xFF, len(presets) & 0xFF))
+    for preset in presets:
+        name_bytes = _truncate_utf8(preset.name, _MAX_FOOD_NAME_LEN)
+        out.append(preset.slot_id & 0xFF)
+        out.append(len(name_bytes))
+        out.extend(name_bytes)
+        out.extend(_put_u24le(_tenths(preset.reference_weight_g)))
+        out.extend(encode_nutrition(preset.nutrition))
+    return bytes(out)
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +954,8 @@ class CosoriScaleClient:
         timeout: float = 6.0,
         response_optional: bool = False,
         flags: int = FLAGS_REQUEST,
+        max_chunk_size: int | None = None,
+        inter_chunk_delay: float = 0.0,
     ) -> bytes:
         """Send a serialized VSV3 request and await its matching response."""
         if not self._ble_connected or self._write_char is None:
@@ -944,7 +976,11 @@ class CosoriScaleClient:
             self._pending[key] = future
 
             try:
-                await self._write_frame(frame)
+                await self._write_frame(
+                    frame,
+                    max_chunk_size=max_chunk_size,
+                    inter_chunk_delay=inter_chunk_delay,
+                )
                 try:
                     return await asyncio.wait_for(future, timeout=timeout)
                 except TimeoutError as err:
@@ -1090,6 +1126,58 @@ class CosoriScaleClient:
         self.presets = all_presets
         _LOGGER.info("Loaded %d built-in scale presets", len(all_presets))
         return all_presets
+
+    async def set_presets(
+        self,
+        presets: Sequence[ScalePreset],
+        *,
+        max_per_page: int = 6,
+    ) -> list[ScalePreset]:
+        """Write quick-food presets to the scale via CMD_SET_PRESETS (0x4440).
+
+        Renumbers slots sequentially `1..N`, chunks writes to 20 bytes (matching
+        VeSync's captured 0x4440 transfer), updates `self.presets`, and returns
+        the saved preset list.
+        """
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        if max_per_page < 1:
+            raise ValueError("max_per_page must be >= 1")
+
+        normalized = [
+            ScalePreset(
+                slot_id=idx,
+                name=p.name,
+                reference_weight_g=p.reference_weight_g,
+                nutrition=p.nutrition,
+            )
+            for idx, p in enumerate(presets, start=1)
+        ]
+
+        if not normalized:
+            pages: list[list[ScalePreset]] = [[]]
+        else:
+            pages = [
+                normalized[i : i + max_per_page]
+                for i in range(0, len(normalized), max_per_page)
+            ]
+
+        total_pages = len(pages)
+        for page_num, chunk in enumerate(pages, start=1):
+            payload = encode_presets_page(chunk, page=page_num, total_pages=total_pages)
+            await self.request(
+                CMD_SET_PRESETS,
+                payload,
+                timeout=5.0,
+                max_chunk_size=20,
+                inter_chunk_delay=0.005,
+            )
+
+        self.presets = normalized
+        self.active_preset_index = None
+        _LOGGER.info("Saved %d presets to Cosori scale", len(normalized))
+        return normalized
 
     def _build_outbound_frame(
         self,

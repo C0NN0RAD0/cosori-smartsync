@@ -11,7 +11,7 @@ Two-way BLE bridge between your **Cosori Smart Nutrition Scale** (`CNS-R002S-S` 
    - `dry_run`: Keep `true` for your first test, then switch to `false` to log entries
 2. Start the app.
 3. Turn on your Cosori scale — it will connect automatically via Home Assistant's Bluetooth adapter (`host_dbus`).
-4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top/scale-preset items (`GET /presets`, `POST /presets/{slot_id}`), or enter barcodes.
+4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top/scale-preset items (`GET /presets`, `POST /presets/{slot_id}`), sync your top foods onto the scale's buttons (`POST /presets/sync`, `POST /presets/add`, `DELETE /presets/{slot_id}`), or enter barcodes.
 
 ## Bluetooth / Scale Discovery (No MAC Needed)
 

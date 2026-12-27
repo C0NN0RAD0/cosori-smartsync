@@ -1,6 +1,6 @@
 # Local secrets & captures
 .env
-Cosori Exp.json
+Cosori *.json
 Swagger UI sparkyfit docs.pdf
 json.json
 sparky-openapi.json
@@ -9,14 +9,6 @@ sparky-openapi.json
 # Python / virtual environments / caches
 __pycache__/
 *.py[cod]
-*$py.class
-.venv/
-venv/
-.pytest_cache/
-
-# macOS
-.DS_Store
-
 *$py.class
 .venv/
 venv/

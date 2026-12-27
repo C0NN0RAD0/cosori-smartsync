@@ -149,6 +149,16 @@
     .food-item .fn { font-size: 14px; font-weight: 600; }
     .food-item .fb { font-size: 12px; color: var(--muted); margin-top: 2px; }
     .food-item .fk { font-size: 13px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+    .food-row { display: flex; align-items: stretch; gap: 6px; }
+    .food-row .food-item { flex: 1; min-width: 0; }
+    .row-act {
+      width: 36px; flex-shrink: 0; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+      font-size: 16px; font-weight: 700; cursor: pointer;
+    }
+    .row-act:active { border-color: var(--accent); color: var(--text); }
+    .scale-bar { display: none; margin-bottom: 8px; }
+    .scale-bar.show { display: flex; justify-content: flex-end; }
     .empty { font-size: 13px; color: var(--muted); text-align: center; padding: 10px 0; }
     .tabs { display: flex; gap: 6px; }
     .tab-btn {
@@ -235,6 +245,9 @@
           <button id="refreshQuickBtn" class="btn-ghost" type="button">↻</button>
         </div>
       </div>
+      <div id="scaleBar" class="scale-bar">
+        <button id="syncPresetsBtn" class="btn-ghost" type="button">Sync Top Foods to Scale</button>
+      </div>
       <div id="quickList" class="food-list"><div class="empty">Loading…</div></div>
     </section>
   </main>
@@ -280,16 +293,24 @@
           f.brand || (f.slot_id != null ? `Preset #${f.slot_id}` : ""),
           `${fmt(p.carbs_100g)}c · ${fmt(p.protein_100g)}p · ${fmt(p.fat_100g)}f / 100g`,
         ].filter(Boolean).join(" — ");
+        const actBtn = f.slot_id != null
+          ? `<button type="button" class="row-act" data-action="remove" data-slot="${escapeHtml(f.slot_id)}" title="Remove from scale">×</button>`
+          : (f.food_id
+              ? `<button type="button" class="row-act" data-action="pin" data-id="${escapeHtml(f.food_id)}" title="Pin to scale presets">+</button>`
+              : "");
         return `
-          <button type="button" class="food-item" data-id="${escapeHtml(f.food_id || "")}"
-                  data-barcode="${escapeHtml(f.barcode || "")}"
-                  data-slot="${f.slot_id != null ? escapeHtml(f.slot_id) : ""}">
-            <div>
-              <div class="fn">${escapeHtml(f.name)}</div>
-              <div class="fb">${escapeHtml(sub)}</div>
-            </div>
-            <div class="fk">${fmt(p.calories_100g, 0)} kcal</div>
-          </button>
+          <div class="food-row">
+            <button type="button" class="food-item" data-id="${escapeHtml(f.food_id || "")}"
+                    data-barcode="${escapeHtml(f.barcode || "")}"
+                    data-slot="${f.slot_id != null ? escapeHtml(f.slot_id) : ""}">
+              <div>
+                <div class="fn">${escapeHtml(f.name)}</div>
+                <div class="fb">${escapeHtml(sub)}</div>
+              </div>
+              <div class="fk">${fmt(p.calories_100g, 0)} kcal</div>
+            </button>
+            ${actBtn}
+          </div>
         `;
       }).join("");
 
@@ -301,6 +322,17 @@
           if (id) selectFood(id);
           else if (slot !== "") selectPreset(Number(slot));
           else if (barcode) scanBarcode(barcode);
+        });
+      });
+
+      container.querySelectorAll(".row-act").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (btn.dataset.action === "pin" && btn.dataset.id) {
+            pinFoodToScale(btn.dataset.id);
+          } else if (btn.dataset.action === "remove" && btn.dataset.slot !== "") {
+            removeScalePreset(Number(btn.dataset.slot));
+          }
         });
       });
     }
@@ -379,6 +411,49 @@
       }
     }
 
+    async function syncTopPresets() {
+      try {
+        const res = await apiJson("presets/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ limit: 6 }),
+        });
+        state.quickData.scale = res.presets || [];
+        renderQuickTab();
+        showToast(`Synced ${res.count} presets to scale`, "ok");
+      } catch (err) {
+        showToast(`Sync failed: ${err.message}`, "err");
+      }
+    }
+
+    async function pinFoodToScale(foodId) {
+      try {
+        const res = await apiJson("presets/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ food_id: foodId }),
+        });
+        state.quickData.scale = res.presets || [];
+        if (state.quickTab === "scale") renderQuickTab();
+        showToast(`Pinned to scale (${res.count} presets)`, "ok");
+      } catch (err) {
+        showToast(`Pin failed: ${err.message}`, "err");
+      }
+    }
+
+    async function removeScalePreset(slotId) {
+      try {
+        const res = await apiJson(`presets/${encodeURIComponent(slotId)}`, {
+          method: "DELETE",
+        });
+        state.quickData.scale = res.presets || [];
+        renderQuickTab();
+        showToast(`Removed preset #${slotId}`, "ok");
+      } catch (err) {
+        showToast(`Remove failed: ${err.message}`, "err");
+      }
+    }
+
     async function runSearch(q) {
       const clean = q.trim();
       if (!clean || isBarcode(clean)) {
@@ -406,6 +481,7 @@
     }
 
     function renderQuickTab() {
+      $("scaleBar").className = state.quickTab === "scale" ? "scale-bar show" : "scale-bar";
       const items = state.quickData[state.quickTab] || [];
       renderFoodList($("quickList"), items, `No ${state.quickTab} foods yet.`);
     }
@@ -524,6 +600,7 @@
       $("resultsCard").style.display = "none";
     });
     $("refreshQuickBtn").addEventListener("click", loadQuickFoods);
+    $("syncPresetsBtn").addEventListener("click", syncTopPresets);
     $("logoutBtn").addEventListener("click", async () => {
       await fetch("auth/logout", { method: "POST" });
       window.location.reload();

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.8
+- Added writing & syncing SparkyFitness foods directly onto the Cosori scale's built-in preset slots using the decoded `0x4440` command (verified byte-for-byte against live VeSync capture, 20-byte chunked).
+- Added `POST /presets/sync`, `POST /presets/add`, and `DELETE /presets/{slot_id}`, plus **"Sync Top Foods to Scale"**, **pin (`+`)**, and **remove (`×`)** controls in the WebUI.
+- Updated `.gitignore` to ignore `Cosori *.json` capture files.
+
 ## 0.2.7
 - Added built-in Cosori scale preset support (`0x4443`): presets are loaded automatically on connect, selectable from the WebUI **Scale** tab (`GET /presets`, `POST /presets/{slot_id}`), and tracked via physical `<` / `>` button presses (`0x444A`).
 - When logging a scale preset on Tick (`✓`), SmartSync first checks SparkyFitness for an exact-name match (case-insensitive) to avoid duplicate foods.

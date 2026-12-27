@@ -30,7 +30,14 @@ from pydantic import BaseModel, Field
 
 from auth import LOGIN_HTML, AuthConfig, AuthManager
 from mqtt_bridge import MqttBridge, MqttConfig
-from scale_client import CosoriScaleClient, CosoriScaleError, Measurement, ScalePreset
+from scale_client import (
+    CosoriNotConnectedError,
+    CosoriScaleClient,
+    CosoriScaleError,
+    Measurement,
+    NutritionValues,
+    ScalePreset,
+)
 from scanner import EvdevScanner, ScannerConfig
 from sparky_client import SparkyClient, SparkyError, SparkyFood
 
@@ -103,6 +110,28 @@ class BridgeConfig:
             host=os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=int(os.environ.get("PORT", "8000")),
         )
+
+
+def _sparky_food_to_preset(slot_id: int, food: SparkyFood) -> ScalePreset:
+    per100 = food.to_per_100g()
+    return ScalePreset(
+        slot_id=slot_id,
+        name=food.name,
+        reference_weight_g=100.0,
+        nutrition=NutritionValues(
+            calories_kcal=per100["calories_100g"],
+            protein_g=per100["protein_100g"],
+            total_fat_g=per100["fat_100g"],
+            saturated_fat_g=per100["saturated_fat_100g"],
+            trans_fat_g=per100["trans_fat_100g"],
+            total_carbs_g=per100["carbs_100g"],
+            dietary_fiber_g=per100["fiber_100g"],
+            sugars_g=per100["sugars_100g"],
+            cholesterol_mg=per100["cholesterol_mg_100g"],
+            sodium_mg=per100["sodium_mg_100g"],
+            iron_mg=per100["iron_mg_100g"],
+        ),
+    )
 
 
 class BridgeOrchestrator:
@@ -298,6 +327,100 @@ class BridgeOrchestrator:
         if self.scale is None:
             return []
         return [p.summary() for p in (getattr(self.scale, "presets", None) or [])]
+
+    def _require_connected_scale(self) -> Any:
+        if self.scale is None or not self.scale.connected:
+            raise CosoriNotConnectedError("Cosori scale is not connected")
+        return self.scale
+
+    async def sync_top_presets(self, *, limit: int = 6) -> dict[str, Any]:
+        """Push top (topped up with recent) SparkyFitness foods to scale preset slots."""
+        scale = self._require_connected_scale()
+        data = await self.sparky.get_recent_and_top_foods(limit=limit)
+        picked: list[SparkyFood] = []
+        seen: set[str] = set()
+        for food in [*(data.get("top") or []), *(data.get("recent") or [])]:
+            key = food.food_id or food.name.strip().lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(food)
+            if len(picked) >= limit:
+                break
+
+        presets = [_sparky_food_to_preset(i, food) for i, food in enumerate(picked, start=1)]
+        saved = await scale.set_presets(presets)
+        result = {
+            "status": "ok",
+            "count": len(saved),
+            "presets": [p.summary() for p in saved],
+        }
+        self.last_event = result
+        return result
+
+    async def add_food_to_presets(
+        self,
+        food_id: str,
+        *,
+        max_slots: int = 10,
+    ) -> dict[str, Any]:
+        """Pin a SparkyFitness food to the scale's preset slots via `0x4440`."""
+        scale = self._require_connected_scale()
+        clean_id = (food_id or "").strip()
+        if not clean_id:
+            raise ValueError("food_id cannot be empty")
+        food = await self.sparky.get_food_by_id(clean_id)
+        if food is None:
+            return {"status": "not_found", "food_id": clean_id}
+
+        existing = list(getattr(scale, "presets", None) or [])
+        target_name = food.name.strip().lower()
+        new_preset = _sparky_food_to_preset(len(existing) + 1, food)
+        updated: list[ScalePreset] = []
+        replaced = False
+        for item in existing:
+            if item.name.strip().lower() == target_name:
+                updated.append(
+                    ScalePreset(
+                        slot_id=item.slot_id,
+                        name=new_preset.name,
+                        reference_weight_g=new_preset.reference_weight_g,
+                        nutrition=new_preset.nutrition,
+                    )
+                )
+                replaced = True
+            else:
+                updated.append(item)
+        if not replaced:
+            updated.append(new_preset)
+            if len(updated) > max_slots:
+                updated = updated[-max_slots:]
+
+        saved = await scale.set_presets(updated)
+        result = {
+            "status": "ok",
+            "count": len(saved),
+            "presets": [p.summary() for p in saved],
+        }
+        self.last_event = result
+        return result
+
+    async def remove_preset(self, slot_id: int) -> dict[str, Any]:
+        """Remove a preset slot from the scale and rewrite remaining slots via `0x4440`."""
+        scale = self._require_connected_scale()
+        existing = list(getattr(scale, "presets", None) or [])
+        remaining = [p for p in existing if p.slot_id != slot_id]
+        if len(remaining) == len(existing):
+            return {"status": "not_found", "slot_id": slot_id}
+
+        saved = await scale.set_presets(remaining)
+        result = {
+            "status": "ok",
+            "count": len(saved),
+            "presets": [p.summary() for p in saved],
+        }
+        self.last_event = result
+        return result
 
     async def select_preset(
         self,
@@ -717,6 +840,14 @@ class PresetSelectRequest(BaseModel):
     )
 
 
+class PresetSyncRequest(BaseModel):
+    limit: int = Field(default=6, ge=1, le=12, description="Number of top/recent foods to sync.")
+
+
+class PresetAddRequest(BaseModel):
+    food_id: str = Field(..., description="SparkyFitness food UUID to pin to the scale.")
+
+
 class LoginRequest(BaseModel):
     password: str = Field(..., description="Configured WEB_PASSWORD.")
 
@@ -760,7 +891,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.7", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.8", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -853,6 +984,34 @@ def create_app(
     async def list_presets() -> dict[str, Any]:
         return {"presets": orchestrator.get_scale_presets()}
 
+    @app.post("/presets/sync")
+    async def sync_presets(body: PresetSyncRequest | None = None) -> dict[str, Any]:
+        try:
+            return await orchestrator.sync_top_presets(limit=body.limit if body else 6)
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+    @app.post("/presets/add")
+    async def add_preset(body: PresetAddRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.add_food_to_presets(body.food_id)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
     @app.post("/presets/{slot_id}")
     async def select_preset(
         slot_id: int,
@@ -863,6 +1022,19 @@ def create_app(
             meal_type=body.meal_type if body else None,
             notes=body.notes if body else None,
         )
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.delete("/presets/{slot_id}")
+    async def delete_preset(slot_id: int) -> dict[str, Any]:
+        try:
+            result = await orchestrator.remove_preset(slot_id)
+        except CosoriNotConnectedError as err:
+            raise HTTPException(status_code=503, detail=str(err)) from err
+        except CosoriScaleError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
         if result.get("status") == "not_found":
             raise HTTPException(status_code=404, detail=result)
         return result
