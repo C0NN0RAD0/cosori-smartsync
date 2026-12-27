@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from auth import LOGIN_HTML, AuthConfig, AuthManager
@@ -971,6 +971,7 @@ class LoginRequest(BaseModel):
 
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def create_app(
@@ -1009,7 +1010,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.10", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.11", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -1082,6 +1083,17 @@ def create_app(
         return HTMLResponse(
             content=UI_HTML_PATH.read_text(encoding="utf-8"),
             headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/static/html5-qrcode.min.js")
+    async def barcode_scanner_script() -> FileResponse:
+        script_path = STATIC_DIR / "html5-qrcode.min.js"
+        if not script_path.exists():
+            raise HTTPException(status_code=404, detail="html5-qrcode.min.js not found")
+        return FileResponse(
+            path=script_path,
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=86400"},
         )
 
     @app.get("/status")

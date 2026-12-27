@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.11
+- Added a **100% local, zero-CDN barcode scanner** to the WebUI (vendored `html5-qrcode` v2.3.8, Apache-2.0, served from `static/html5-qrcode.min.js`):
+  - Live rear-camera scanning with native `BarcodeDetector` + ZXing fallback, 1D barcode scan box, torch toggle, audio beep/haptic feedback, and automatic cleanup on close/Escape/tab hide.
+  - **Photo Scan** fallback (`<input type="file" capture="environment">`) so phone camera scanning still works over plain HTTP LAN IPs or for curved/small barcodes.
+  - Global keyboard-wedge HID scanner capture when no text input is focused.
+- Added **zero-MAC BLE auto-discovery** on macOS and Linux by extracting the scale's real 6-byte MAC from VeSync BLE manufacturer data (`0x06D0`).
+- Added `--probe-history` (`CMD_QUERY_OFFLINE_HISTORY` / `0x4446`) to `test_hardware.py` and `query_offline_history_raw()` to `CosoriScaleClient`.
+- Added an inline SVG favicon to `ui.html` to stop `/favicon.ico` 404 logs.
+
 ## 0.2.10
 - Switched `0x4444` live nutrition streaming to ACK-paced requests (`flags=0x03`, `response_optional=True`, `timeout=0.8s`, 20-byte chunks) so at most one frame is in flight at a time — eliminating BlueZ HCI TX bufferbloat stalls and `0g → food → 0g` display flicker on weak BLE links (e.g. `-78 dBm` RSSI).
 - Raised default `keepalive_interval` from `0.15s` to `0.25s` (still floored at `0.08s` on weight changes).
