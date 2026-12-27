@@ -191,6 +191,11 @@ Home Assistant Ingress (`172.30.32.2` with a non-empty `X-Ingress-Path` header) 
 | `POST` | `/presets/{slot_id}/move` | `{"direction": "up" \| "down"}` — reorder a preset slot |
 | `POST` | `/presets/{slot_id}` | Select a scale preset by slot ID (optional `meal_type`, `notes`) |
 | `DELETE` | `/presets/{slot_id}` | Remove a preset slot from the scale and rewrite remaining slots |
+| `GET` | `/history` | List unsynced offline weighings (`0x4446`); pass `?include_synced=true` to include handled records |
+| `POST` | `/history/refresh` | Re-query offline history from the connected scale and auto-sync new records |
+| `POST` | `/history/sync` | Log all unsynced offline weighings in chronological order |
+| `POST` | `/history/{record_key}/log` | Log a specific offline weighing with its original date/time (optional `meal_type`, `notes`) |
+| `POST` | `/history/{record_key}/dismiss` | Mark an offline weighing as dismissed without logging it |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
 | `POST` | `/auth/login` | `{"password": "..."}` — issue a signed 30-day `HttpOnly` session cookie |
 | `POST` | `/auth/logout` | Clear the session cookie |
@@ -213,7 +218,7 @@ All settings work via `.env` / environment variables in standalone mode, and map
 | Variable | Default | Description |
 | --- | --- | --- |
 | `COSORI_ADDRESS` | *(auto-scan)* | Optional BLE address / macOS UUID to pin one of multiple scales |
-| `COSORI_MAC` | *(unset)* | Real 6-byte MAC override (**required on macOS only**; auto-read on Linux/HAOS) |
+| `COSORI_MAC` | *(unset)* | Real 6-byte MAC fallback (auto-extracted from BLE manufacturer data `0x06D0` on macOS & Linux) |
 | `DRY_RUN` | `true` | Log what would be posted without writing to SparkyFitness |
 | `DEFAULT_MEAL_TYPE` | `auto` | `auto` (time-of-day) or fixed name (`Breakfast`, `Lunch`, `Dinner`, `Snacks`) |
 | `ENTRY_NOTE` | `Logged via Cosori Smart Scale` | Default note attached to entries (set empty to omit) |
@@ -221,6 +226,8 @@ All settings work via `.env` / environment variables in standalone mode, and map
 | `STALE_READING_SECONDS` | `10.0` | Reject tick confirmations older than this |
 | `TICK_DEBOUNCE_SECONDS` | `2.0` | Ignore rapid repeat ticks inside this window |
 | `RECONNECT_DELAY_SECONDS` | `3.0` | Retry delay after BLE errors |
+| `AUTO_SYNC_OFFLINE_HISTORY` | `true` | Automatically log new offline preset weighings (`0x4446`) after initial checkpoint |
+| `STATE_FILE` | *(auto)* | Path for offline history deduplication state (`/data/cosori_state.json` in HA, `.cosori_state.json` locally) |
 
 ### Barcode Input, HTTP & Security
 | Variable | Default | Description |

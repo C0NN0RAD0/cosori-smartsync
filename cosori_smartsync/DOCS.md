@@ -11,7 +11,14 @@ Two-way BLE bridge between your **Cosori Smart Nutrition Scale** (`CNS-R002S-S` 
    - `dry_run`: Keep `true` for your first test, then switch to `false` to log entries
 2. Start the app.
 3. Turn on your Cosori scale — it will connect automatically via Home Assistant's Bluetooth adapter (`host_dbus`).
-4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top/scale-preset items (`GET /presets`, `POST /presets/{slot_id}`), sync your top foods onto the scale's buttons (`POST /presets/sync`, `POST /presets/add`, `DELETE /presets/{slot_id}`), or enter barcodes.
+4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top/scale-preset items (`GET /presets`, `POST /presets/{slot_id}`), sync your top foods onto the scale's buttons (`POST /presets/sync`, `POST /presets/add`, `DELETE /presets/{slot_id}`), scan barcodes with the built-in local camera/photo scanner (zero external CDN), or review/sync offline weighings from the **History** tab.
+
+## Offline Weighing History (`0x4446`)
+
+Preset weighings confirmed while the scale is disconnected are automatically queried on connect and tracked in `/data/cosori_state.json`.
+
+- **Safe first run:** Existing historical records stay visible in the **History** tab for manual Log (`✓`) / Dismiss (`×`) instead of spamming SparkyFitness.
+- **`auto_sync_offline_history`** *(optional, default `true`)*: Automatically logs new offline weighings recorded after that initial checkpoint using their original local timestamp. Set to `false` to always review them manually in the **History** tab.
 
 ## Bluetooth / Scale Discovery (No MAC Needed)
 
