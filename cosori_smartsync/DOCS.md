@@ -54,6 +54,7 @@ Restart the app after plugging in or changing the setting.
   - Browsers see a dark-mode login screen with a 30-day signed `HttpOnly` cookie (works cleanly with iOS Safari *Add to Home Screen*).
   - Home Assistant Ingress requests (`172.30.32.2` with `X-Ingress-Path`) bypass the password automatically so you aren't prompted twice.
   - Set `auth_bypass_hosts` to a comma-separated list of IPs, CIDRs (e.g. `192.168.1.0/24`), or hostnames to skip authentication for trusted devices.
+  - Set `auth_bypass_hosts_only: true` to **block everyone else with `403 Forbidden`** (nothing renders, no password needed). Leaving `auth_bypass_hosts` blank with `auth_bypass_hosts_only: true` restricts access strictly to Home Assistant Ingress.
   - iOS Shortcuts / `curl` can authenticate with `Authorization: Bearer <password>`, `X-API-Key: <password>`, or HTTP Basic Auth.
 
 ## iOS Shortcuts / External API

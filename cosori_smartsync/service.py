@@ -666,19 +666,31 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.4", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.5", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next: Any) -> Response:
-        if not auth.enabled or request.url.path in ("/auth/login", "/auth/logout"):
+        if not auth.enabled:
             request.state.auth_bypassed = False
             return await call_next(request)
 
         client_ip = request.client.host if request.client else None
         if await auth.is_bypassed(client_ip, request.headers):
             request.state.auth_bypassed = True
+            return await call_next(request)
+
+        if auth.config.bypass_hosts_only:
+            if request.method == "GET" and request.url.path == "/":
+                return Response(status_code=403, headers={"Cache-Control": "no-store"})
+            return JSONResponse(
+                content={"detail": "Forbidden"},
+                status_code=403,
+            )
+
+        if request.url.path in ("/auth/login", "/auth/logout"):
+            request.state.auth_bypassed = False
             return await call_next(request)
 
         if auth.is_authenticated(request.headers, request.cookies):
@@ -700,7 +712,7 @@ def create_app(
 
     @app.post("/auth/login")
     async def login(body: LoginRequest, response: Response) -> dict[str, str]:
-        if not auth.enabled:
+        if not auth.password_enabled:
             return {"status": "ok"}
         if not auth.verify_password(body.password):
             raise HTTPException(status_code=401, detail="Invalid password")
@@ -732,6 +744,7 @@ def create_app(
         status["auth"] = {
             "enabled": auth.enabled,
             "bypassed": bool(getattr(request.state, "auth_bypassed", False)),
+            "bypass_hosts_only": auth.config.bypass_hosts_only,
         }
         return status
 

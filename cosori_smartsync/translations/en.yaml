@@ -74,6 +74,9 @@ configuration:
   auth_bypass_hosts:
     name: Auth Bypass Hosts / IPs (Optional)
     description: Comma-separated IPs, CIDRs (e.g. 192.168.1.0/24), or hostnames allowed to bypass the web password.
+  auth_bypass_hosts_only:
+    name: Restrict to Bypass Hosts Only
+    description: When enabled, blocks all clients not in Auth Bypass Hosts / IPs (or Home Assistant Ingress) with 403 Forbidden and renders nothing — no password required. Leaving Auth Bypass Hosts blank locks access strictly to Home Assistant Ingress.
   log_level:
     name: Log Level
     description: Logging verbosity (DEBUG enables verbose GET /status polling and BLE diagnostics).

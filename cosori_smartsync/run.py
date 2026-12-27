@@ -39,6 +39,7 @@ _DIRECT_OPTION_MAP: tuple[tuple[str, str], ...] = (
     ("scanner_grab", "SCANNER_GRAB"),
     ("web_password", "WEB_PASSWORD"),
     ("auth_bypass_hosts", "AUTH_BYPASS_HOSTS"),
+    ("auth_bypass_hosts_only", "AUTH_BYPASS_HOSTS_ONLY"),
     ("log_level", "LOG_LEVEL"),
     ("mqtt_prefix", "MQTT_PREFIX"),
     ("mqtt_discovery_prefix", "MQTT_DISCOVERY_PREFIX"),

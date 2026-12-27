@@ -34,6 +34,12 @@ _DEFAULT_COOKIE_MAX_AGE = 30 * 86400
 _DNS_CACHE_TTL_SECONDS = 60.0
 
 
+def _parse_bool(value: str | None, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _parse_host_list(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return ()
@@ -58,6 +64,7 @@ class AuthConfig:
 
     password: str = ""
     bypass_hosts: tuple[str, ...] = ()
+    bypass_hosts_only: bool = False
     cookie_max_age_seconds: int = _DEFAULT_COOKIE_MAX_AGE
 
     @classmethod
@@ -65,6 +72,7 @@ class AuthConfig:
         return cls(
             password=os.environ.get("WEB_PASSWORD", ""),
             bypass_hosts=_parse_host_list(os.environ.get("AUTH_BYPASS_HOSTS")),
+            bypass_hosts_only=_parse_bool(os.environ.get("AUTH_BYPASS_HOSTS_ONLY"), False),
         )
 
 
@@ -91,13 +99,18 @@ class AuthManager:
         self._dns_cache: dict[str, tuple[float, frozenset[IPAddress]]] = {}
 
     @property
-    def enabled(self) -> bool:
+    def password_enabled(self) -> bool:
         """True when a non-empty web password is configured."""
         return bool(self.config.password)
 
+    @property
+    def enabled(self) -> bool:
+        """True when password auth or bypass-hosts-only mode is active."""
+        return bool(self.config.password) or self.config.bypass_hosts_only
+
     def verify_password(self, candidate: str) -> bool:
         """Constant-time password verification."""
-        if not self.enabled or not candidate:
+        if not self.password_enabled or not candidate:
             return False
         return hmac.compare_digest(
             candidate.encode("utf-8"),
@@ -117,7 +130,7 @@ class AuthManager:
 
     def verify_session_token(self, token: str | None, now: int | None = None) -> bool:
         """Verify token signature and expiry in constant time."""
-        if not self.enabled or not token or "." not in token:
+        if not self.password_enabled or not token or "." not in token:
             return False
         exp_str, sig = token.split(".", 1)
         if not exp_str.isdigit() or not sig:
@@ -190,8 +203,8 @@ class AuthManager:
         cookies: Mapping[str, str],
     ) -> bool:
         """Check session cookie, Bearer token, X-API-Key, or HTTP Basic Auth."""
-        if not self.enabled:
-            return True
+        if not self.password_enabled:
+            return False
 
         # 1. Signed session cookie
         token = cookies.get(self.COOKIE_NAME)

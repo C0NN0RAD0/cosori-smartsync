@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.2.5
+- Added `AUTH_BYPASS_HOSTS_ONLY` (`auth_bypass_hosts_only` in Home Assistant) to restrict access strictly to Home Assistant Ingress and configured `AUTH_BYPASS_HOSTS` IPs/CIDRs/hostnames — returning `403 Forbidden` with nothing rendered to anyone else, no password required.
+
 ## 0.2.4
 - Fixed nutrition display flickering back to plain weight while sitting at 0g by matching VeSync's `0x4444` keepalive cadence (`0.15s` with `0.08s` floor) and 20-byte BlueZ-safe GATT chunking with a 5ms inter-chunk pacing delay.
 - Increased `0x444C=0x01` activation ACK timeout to `1.0s` and cleared `_weight_changed_event` after the initial push to avoid racing/double-sending.
