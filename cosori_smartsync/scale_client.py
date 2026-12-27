@@ -458,9 +458,22 @@ def decode_nutrition(data: bytes) -> NutritionValues:
 
 
 def encode_food_context(name: str, nutrition: NutritionValues) -> bytes:
-    """Encode plaintext payload for CMD_SET_FOOD_CONTEXT (0x4444)."""
-    encoded_name = name[:_MAX_FOOD_NAME_LEN].encode("utf-8")
-    return bytes([len(encoded_name)]) + encoded_name + encode_nutrition(nutrition)
+    """Encode plaintext payload for CMD_SET_FOOD_CONTEXT (0x4444).
+
+    Truncates safely on UTF-8 character boundaries so the encoded name never
+    exceeds `_MAX_FOOD_NAME_LEN` (20) bytes.
+    """
+    raw = name.encode("utf-8")
+    if len(raw) > _MAX_FOOD_NAME_LEN:
+        raw = raw[:_MAX_FOOD_NAME_LEN]
+        # Drop any trailing incomplete multi-byte UTF-8 sequence
+        while raw:
+            try:
+                raw.decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                raw = raw[:-1]
+    return bytes([len(raw)]) + raw + encode_nutrition(nutrition)
 
 
 def decode_food_context(data: bytes) -> tuple[str, NutritionValues]:
@@ -553,7 +566,8 @@ class CosoriScaleClient:
         on_tick_confirm: Callable[[float], Any] | None = None,
         on_weight: Callable[[Measurement], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-        keepalive_interval: float = 0.5,
+        keepalive_interval: float = 0.15,
+        min_push_interval: float = 0.08,
     ) -> None:
         self._device_or_address = device_or_address
         self._mac_address = self._resolve_mac_address(device_or_address, mac_address)
@@ -563,6 +577,9 @@ class CosoriScaleClient:
         self._on_weight = on_weight
         self._on_disconnect = on_disconnect
         self._keepalive_interval = keepalive_interval
+        self._min_push_interval = min_push_interval
+        self._last_push_monotonic: float = 0.0
+        self._last_push_warn_monotonic: float = 0.0
 
         # Public telemetry state
         self.latest_weight_g: float | None = None
@@ -675,6 +692,7 @@ class CosoriScaleClient:
                 await acquire_mtu()
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("Could not explicitly acquire BLE MTU", exc_info=True)
+        _LOGGER.debug("BLE mtu_size=%s", getattr(client, "mtu_size", None))
 
         notify_char = client.services.get_characteristic(NOTIFY_UUID)
         write_char = client.services.get_characteristic(WRITE_UUID)
@@ -782,8 +800,9 @@ class CosoriScaleClient:
         )
 
         self._active_profile = profile
-        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=0.3)
+        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=1.0)
         await self._push_food_context(profile, self.latest_weight_g or 0.0)
+        self._weight_changed_event.clear()
         self._ensure_nutrition_task()
         return profile
 
@@ -850,6 +869,8 @@ class CosoriScaleClient:
         *,
         key_type: int = 1,
         flags: int = FLAGS_PUSH,
+        max_chunk_size: int | None = None,
+        inter_chunk_delay: float = 0.0,
     ) -> None:
         """Send a VSV3 frame without waiting for a response."""
         if not self.connected or self._write_char is None:
@@ -864,7 +885,11 @@ class CosoriScaleClient:
                 key_type=key_type,
                 flags=flags,
             )
-            await self._write_frame(frame)
+            await self._write_frame(
+                frame,
+                max_chunk_size=max_chunk_size,
+                inter_chunk_delay=inter_chunk_delay,
+            )
 
     # ------------------------------------------------------------------
     # Internal Protocol & Handshake
@@ -993,7 +1018,13 @@ class CosoriScaleClient:
         self._sequence = (self._sequence + 1) & 0xFF
         return seq
 
-    async def _write_frame(self, frame: bytes) -> None:
+    async def _write_frame(
+        self,
+        frame: bytes,
+        *,
+        max_chunk_size: int | None = None,
+        inter_chunk_delay: float = 0.0,
+    ) -> None:
         if self._client is None or self._write_char is None:
             raise CosoriNotConnectedError("The scale is not connected")
 
@@ -1010,6 +1041,8 @@ class CosoriScaleClient:
             sizes.append(mtu - 3)
 
         chunk_size = min(min(sizes), 244) if sizes else 20
+        if max_chunk_size is not None and max_chunk_size > 0:
+            chunk_size = min(chunk_size, max_chunk_size)
         if chunk_size < 20:
             chunk_size = 20
 
@@ -1020,7 +1053,10 @@ class CosoriScaleClient:
                     frame[offset : offset + chunk_size],
                     response=False,
                 )
-                await asyncio.sleep(0)
+                if inter_chunk_delay > 0 and (offset + chunk_size) < len(frame):
+                    await asyncio.sleep(inter_chunk_delay)
+                else:
+                    await asyncio.sleep(0)
         except Exception as err:
             raise CosoriConnectionError(str(err)) from err
 
@@ -1093,7 +1129,10 @@ class CosoriScaleClient:
             payload,
             key_type=1,
             flags=FLAGS_PUSH,
+            max_chunk_size=20,
+            inter_chunk_delay=0.005,
         )
+        self._last_push_monotonic = time.monotonic()
 
     def _ensure_nutrition_task(self) -> None:
         if self._nutrition_task is None or self._nutrition_task.done():
@@ -1117,13 +1156,22 @@ class CosoriScaleClient:
                 except TimeoutError:
                     pass
 
+                # Floor push cadence so rapid weight jitter doesn't flood BlueZ
+                # faster than VeSync's ~84ms stream interval.
+                elapsed = time.monotonic() - self._last_push_monotonic
+                if elapsed < self._min_push_interval:
+                    await asyncio.sleep(self._min_push_interval - elapsed)
+
                 profile = self._active_profile
                 if profile is None or not self.connected:
                     break
                 try:
                     await self._push_food_context(profile, self.latest_weight_g or 0.0)
-                except CosoriScaleError:
-                    _LOGGER.debug("Nutrition display push failed", exc_info=True)
+                except CosoriScaleError as err:
+                    now = time.monotonic()
+                    if (now - self._last_push_warn_monotonic) >= 5.0:
+                        self._last_push_warn_monotonic = now
+                        _LOGGER.warning("Nutrition display push failed: %s", err)
         except asyncio.CancelledError:
             pass
 

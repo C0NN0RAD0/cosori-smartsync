@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4
+- Fixed nutrition display flickering back to plain weight while sitting at 0g by matching VeSync's `0x4444` keepalive cadence (`0.15s` with `0.08s` floor) and 20-byte BlueZ-safe GATT chunking with a 5ms inter-chunk pacing delay.
+- Increased `0x444C=0x01` activation ACK timeout to `1.0s` and cleared `_weight_changed_event` after the initial push to avoid racing/double-sending.
+- Safely truncated multi-byte UTF-8 food names to `<= 20` bytes in `encode_food_context()`.
+- Logged throttled `WARNING` messages when nutrition display pushes fail (and `mtu_size` at `DEBUG` on connect).
+
 ## 0.2.3
 - Added optional WebUI & HTTP API password protection (`WEB_PASSWORD` / `web_password`) with a dark-mode login screen, 30-day signed `HttpOnly` cookie, and `Authorization: Bearer` / `X-API-Key` / Basic Auth support for iOS Shortcuts and `curl`.
 - Added `AUTH_BYPASS_HOSTS` / `auth_bypass_hosts` for bypassing auth by IP, CIDR subnet, or hostname (resolved via DNS with a 60s cache).
