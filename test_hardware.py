@@ -14,9 +14,14 @@ import argparse
 import asyncio
 import logging
 import os
+from pathlib import Path
 import sys
 
 from dotenv import load_dotenv
+
+_PKG_DIR = str(Path(__file__).resolve().parent / "cosori_smartsync")
+if _PKG_DIR not in sys.path:
+    sys.path.insert(0, _PKG_DIR)
 
 from scale_client import CosoriScaleClient, Measurement
 

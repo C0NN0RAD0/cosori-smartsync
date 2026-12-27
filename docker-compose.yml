@@ -1,0 +1,16 @@
+services:
+  cosori-smartsync:
+    build: ./cosori_smartsync
+    container_name: cosori-smartsync
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - ENABLE_STDIN=false
+    volumes:
+      - /var/run/dbus:/var/run/dbus:ro
+      # Uncomment below to enable a USB / 2.4GHz HID barcode scanner (set SCANNER_DEVICE=auto in .env)
+      # - /dev/input:/dev/input:ro
+    # group_add:
+    #   - input

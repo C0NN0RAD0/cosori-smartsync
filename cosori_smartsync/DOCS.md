@@ -1,0 +1,46 @@
+# Cosori SmartSync — Home Assistant App
+
+Two-way BLE bridge between your **Cosori Smart Nutrition Scale** (`CNS-R002S-S` / VeSync VSV3) and a self-hosted **SparkyFitness** instance.
+
+## Setup
+
+1. Open **Configuration** and fill in:
+   - `sparky_url`: Base URL of your SparkyFitness instance (e.g. `https://sparky.example.com`)
+   - `sparky_token`: Your SparkyFitness API key (`x-api-key`)
+   - `sparky_verify_ssl`: Set to `false` if using a self-signed LAN certificate
+   - `dry_run`: Keep `true` for your first test, then switch to `false` to log entries
+2. Start the app.
+3. Turn on your Cosori scale — it will connect automatically via Home Assistant's Bluetooth adapter (`host_dbus`).
+4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top items, or enter barcodes.
+
+## MQTT Auto-Discovery
+
+If the official **Mosquitto broker** add-on is installed and `mqtt_enabled` is `true` with `mqtt_host` left blank, Cosori SmartSync automatically pulls MQTT credentials from Home Assistant Supervisor and publishes:
+
+- `binary_sensor` — Connected
+- `sensor` — Weight (`g`, attributes: `unit`, `stable`)
+- `sensor` — Battery (`%`)
+- `sensor` — Active Food
+- `sensor` — Last Logged
+
+To use a different broker, fill in `mqtt_host`, `mqtt_port`, `mqtt_username`, and `mqtt_password`.
+
+## USB / 2.4GHz HID Barcode Scanner
+
+Plug a USB or 2.4GHz wireless barcode scanner into your Home Assistant host and set:
+
+- `scanner_device`: `auto` (or an explicit `/dev/input/by-id/...` path)
+- `scanner_grab`: `true` (prevents scanned digits leaking to the host console)
+
+Restart the app after plugging in or changing the setting.
+
+## iOS Shortcuts / External API
+
+Port `8000` is optionally exposed for direct LAN requests (such as iOS Shortcuts):
+
+```http
+POST http://<home-assistant-ip>:8000/scan
+Content-Type: application/json
+
+{"barcode": "7394376616037"}
+```

@@ -324,7 +324,7 @@
 
     async function scanBarcode(code) {
       try {
-        const res = await apiJson("/scan", {
+        const res = await apiJson("scan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ barcode: code, ...optionalBodyFields() }),
@@ -341,7 +341,7 @@
 
     async function selectFood(foodId) {
       try {
-        const res = await apiJson("/select", {
+        const res = await apiJson("select", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ food_id: foodId, ...optionalBodyFields() }),
@@ -362,7 +362,7 @@
         return;
       }
       try {
-        const data = await apiJson(`/foods/search?q=${encodeURIComponent(clean)}&limit=15`);
+        const data = await apiJson(`foods/search?q=${encodeURIComponent(clean)}&limit=15`);
         $("resultsCard").style.display = "block";
         renderFoodList($("resultsList"), data.results, "No matching foods found.");
       } catch (err) {
@@ -372,7 +372,7 @@
 
     async function loadQuickFoods() {
       try {
-        const data = await apiJson("/foods/quick?limit=10");
+        const data = await apiJson("foods/quick?limit=10");
         state.quickData = { recent: data.recent || [], top: data.top || [] };
         renderQuickTab();
       } catch (err) {
@@ -387,7 +387,7 @@
 
     async function pollStatus() {
       try {
-        const s = await apiJson("/status");
+        const s = await apiJson("status");
         const sc = s.scale || {};
         $("dryPill").style.display = s.dry_run ? "inline-flex" : "none";
         $("scaleDot").className = sc.connected ? "dot on" : "dot";
@@ -483,7 +483,7 @@
     });
 
     $("clearBtn").addEventListener("click", async () => {
-      await fetch("/clear", { method: "POST" });
+      await fetch("clear", { method: "POST" });
       pollStatus();
     });
     $("clearSearchBtn").addEventListener("click", () => {

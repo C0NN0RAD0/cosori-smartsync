@@ -6,12 +6,18 @@ A lightweight, modular Python bridge that connects a **Cosori Smart Nutrition Sc
 
 | File | Responsibility |
 | --- | --- |
-| `scale_client.py` | Pure `bleak` + `cryptography` async VSV3 BLE client (framing, checksum, 16-bit DH + AES-128-CBC handshake, live weight stream, nutrition display push, tick callback). Accepts a MAC string or Bleak `BLEDevice`. |
-| `sparky_client.py` | Pure `httpx` async REST client for SparkyFitness (`x-api-key` auth, barcode lookup, search/recent/top foods, auto-caching external foods via `POST /api/foods`, unit-matched `POST /api/food-entries` with optional `notes`). |
-| `mqtt_bridge.py` | Optional async MQTT bridge (`aiomqtt`) with **Home Assistant MQTT Auto-Discovery** and remote `scan`/`clear` command topics. Disabled when `MQTT_HOST` is unset. |
-| `service.py` | Thin FastAPI orchestrator tying BLE, SparkyFitness, MQTT, a `stdin` barcode listener, and guardrails (`DRY_RUN`, min weight, stale reading check, tick debounce) together. |
-| `ui.html` | Single-file, zero-CDN mobile-first kitchen web UI served at `GET /`. |
+| `cosori_smartsync/scale_client.py` | Pure `bleak` + `cryptography` async VSV3 BLE client (framing, checksum, 16-bit DH + AES-128-CBC handshake, live weight stream, nutrition display push, tick callback). Accepts a MAC string or Bleak `BLEDevice`. |
+| `cosori_smartsync/sparky_client.py` | Pure `httpx` async REST client for SparkyFitness (`x-api-key` auth, barcode lookup, search/recent/top foods, auto-caching external foods via `POST /api/foods`, unit-matched `POST /api/food-entries` with optional `notes`). |
+| `cosori_smartsync/mqtt_bridge.py` | Optional async MQTT bridge (`aiomqtt`) with **Home Assistant MQTT Auto-Discovery** and remote `scan`/`clear` command topics. Disabled when `MQTT_HOST` is unset. |
+| `cosori_smartsync/scanner.py` | Optional Linux `evdev` HID barcode scanner listener for headless USB / 2.4GHz / Bluetooth scanners in keyboard wedge mode. |
+| `cosori_smartsync/service.py` | Thin FastAPI orchestrator tying BLE, SparkyFitness, MQTT, `evdev`/`stdin` barcode inputs, and guardrails (`DRY_RUN`, min weight, stale reading check, tick debounce) together. |
+| `cosori_smartsync/run.py` | Unified container entrypoint: loads `/data/options.json` + Supervisor MQTT credentials in Home Assistant OS, or `.env`/env vars in standalone Docker. |
+| `cosori_smartsync/ui.html` | Single-file, zero-CDN mobile-first kitchen web UI served at `GET /` (uses relative URLs for Home Assistant Ingress compatibility). |
+| `cosori_smartsync/config.yaml` / `Dockerfile` | Home Assistant App (Add-on) manifest and multi-arch container image (shared with `docker-compose.yml`). |
+| `service.py` | Thin root launcher shim forwarding to `cosori_smartsync/service.py` for local development. |
 | `test_hardware.py` | Standalone CLI to verify connecting, pushing macros, and catching the tick button on real hardware. |
+| `docker-compose.yml` | Standalone Linux / Raspberry Pi / LXC Docker Compose deployment. |
+| `systemd/cosori-smartsync.service` | Bare-metal Linux / LXC `systemd` service template. |
 
 ## Quick Start
 
@@ -58,6 +64,47 @@ Turn on the scale, confirm `"Test Food"` updates live on the screen when you pla
 | `GET` | `/foods/search?q=chicken&limit=15` | Search SparkyFitness foods by name (for loose/non-barcode items) |
 | `POST` | `/select` | `{"food_id": "<uuid>", "meal_type": "Dinner", "notes": "..."}` — push a non-barcode food to the scale |
 | `POST` | `/clear` | Clear active food and exit nutrition-display mode on the scale |
+
+## Headless Deployment
+
+### Option A: Home Assistant App (Add-on) — Recommended for HAOS
+
+1. In Home Assistant, go to **Settings → Apps (Add-ons) → Add-on Store → ⋮ → Repositories**.
+2. Add:
+   ```text
+   https://github.com/C0NN0RAD0/cosori-smartsync
+   ```
+3. Install **Cosori SmartSync**, set `sparky_url` and `sparky_token` in **Configuration** (keep `dry_run: true` for your first test), and start the app.
+4. Click **Cosori Scale** in the sidebar (Ingress). If Mosquitto is installed, MQTT auto-discovery configures itself automatically via Home Assistant Supervisor.
+
+> On Linux / Home Assistant OS, `cosori_mac` can usually be left blank because BlueZ provides the real Bluetooth MAC address automatically.
+
+### Option B: Standalone Docker Compose (Linux / Raspberry Pi / Proxmox LXC)
+
+```bash
+cp .env.example .env
+# Edit SPARKY_URL, SPARKY_TOKEN, and optionally MQTT_HOST / SCANNER_DEVICE
+docker compose up -d --build
+```
+
+The container uses `network_mode: host` and mounts `/var/run/dbus:/var/run/dbus:ro` for BlueZ BLE access.
+
+### Option C: Bare-Metal Linux (`systemd`)
+
+```bash
+sudo cp systemd/cosori-smartsync.service /etc/systemd/system/
+# Edit paths / User / SupplementaryGroups if not installing in /opt/cosori-smartsync
+sudo systemctl daemon-reload
+sudo systemctl enable --now cosori-smartsync
+```
+
+### USB / 2.4GHz HID Barcode Scanner (`evdev`)
+
+On headless Linux (Docker, HAOS, Raspberry Pi, LXC), Cosori SmartSync can read barcodes directly from a USB or 2.4GHz/Bluetooth HID scanner without a focused terminal:
+
+- **Home Assistant App:** Set `scanner_device: auto` (or `/dev/input/by-id/...`) and `scanner_grab: true`.
+- **Docker Compose:** Uncomment the `/dev/input:/dev/input:ro` volume and `group_add: [input]` lines in `docker-compose.yml`, and set `SCANNER_DEVICE=auto` in `.env`.
+- **Bare-metal Linux:** Set `SCANNER_DEVICE=auto` in `.env` and ensure the service user belongs to the `input` group.
 
 ## iOS Shortcut Recipe
 
@@ -125,6 +172,8 @@ action:
 | `TICK_DEBOUNCE_SECONDS` | `2.0` | Ignore rapid repeat ticks inside this window |
 | `RECONNECT_DELAY_SECONDS` | `3.0` | Retry delay after BLE errors |
 | `ENABLE_STDIN` | `true` | Listen for barcodes on terminal `stdin` |
+| `SCANNER_DEVICE` | *(disabled)* | Linux `evdev` HID scanner (`auto` or `/dev/input/...`) |
+| `SCANNER_GRAB` | `true` | Exclusively grab the `evdev` scanner device |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | HTTP bind address and port |
 | `MQTT_HOST` | *(disabled)* | MQTT broker hostname to enable HA auto-discovery |
 | `MQTT_PORT` | `1883` | MQTT broker port |

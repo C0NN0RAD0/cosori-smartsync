@@ -1,0 +1,20 @@
+[Unit]
+Description=Cosori SmartSync (BLE nutrition scale to SparkyFitness bridge)
+After=network-online.target bluetooth.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/cosori-smartsync
+EnvironmentFile=/opt/cosori-smartsync/.env
+Environment=ENABLE_STDIN=false
+ExecStart=/opt/cosori-smartsync/.venv/bin/python /opt/cosori-smartsync/service.py
+Restart=always
+RestartSec=3
+
+# Grant BLE access without running as root (optional, remove if running as root)
+# User=cosori
+# SupplementaryGroups=bluetooth input
+
+[Install]
+WantedBy=multi-user.target
