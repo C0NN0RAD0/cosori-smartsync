@@ -1,0 +1,1163 @@
+"""Pure BLE protocol & async client for the Cosori Smart Nutrition Scale (VSV3 / CNS-R002S-S).
+
+This module has zero HTTP / FastAPI dependencies and accepts either a Bluetooth
+MAC address string or a Bleak ``BLEDevice`` instance so it can be embedded in
+the standalone FastAPI bridge service or a Home Assistant integration.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+import datetime as dt
+import hashlib
+import inspect
+import logging
+import math
+import os
+import secrets
+import time
+from typing import Any
+
+from bleak import BleakClient, BleakScanner
+from bleak.backends.device import BLEDevice
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+_LOGGER = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# GATT UUIDs (VeSync VSV3 custom service)
+# ---------------------------------------------------------------------------
+SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
+NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
+WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+EXTRA_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
+
+# ---------------------------------------------------------------------------
+# VSV3 Framing Constants
+# ---------------------------------------------------------------------------
+FRAME_MAGIC = 0xA5
+FLAGS_REQUEST = 0x23
+FLAGS_RESPONSE = 0x13
+FLAGS_PUSH = 0x03
+CMD_VERSION = 0x01
+
+MIN_FRAME_LEN = 11
+MAX_FRAME_LEN = 8192
+
+# ---------------------------------------------------------------------------
+# VSV3 Command IDs (uint16 little-endian at frame bytes 7..8)
+# ---------------------------------------------------------------------------
+CMD_KEY_NEGOTIATION = 0x4201
+CMD_BIND = 0x4202
+CMD_SET_UNIT_CONFIG = 0x4102
+CMD_QUERY_QUICK_FOOD = 0x4443
+CMD_SET_FOOD_CONTEXT = 0x4444
+CMD_QUERY_OFFLINE_HISTORY = 0x4446
+CMD_QUERY_LANGUAGE = 0x4448
+CMD_BUTTON_REPORT = 0x444A
+CMD_SET_SAVE_STATE = 0x444C
+CMD_SET_TIME = 0xA081
+CMD_QUERY_BATTERY = 0xA100
+CMD_SET_STANDBY = 0xA104
+CMD_WAKE_EVENT = 0xA178
+CMD_UNIT_REPORT = 0xA182
+CMD_LIVE_MEASUREMENT = 0xA187
+CMD_QUERY_STATUS = 0xA188
+
+# ---------------------------------------------------------------------------
+# Units & Nutrition Field Order
+# ---------------------------------------------------------------------------
+WEIGHT_UNIT_CODES: dict[int, str] = {
+    0x0000: "oz",
+    0x0001: "lb:oz",
+    0x0002: "g",
+    0x0103: "mL water",
+    0x0203: "mL milk",
+    0x0104: "fl oz water",
+    0x0204: "fl oz milk",
+}
+
+NUTRIENT_ORDER: tuple[str, ...] = (
+    "calories_kcal",
+    "protein_g",
+    "total_fat_g",
+    "saturated_fat_g",
+    "trans_fat_g",
+    "total_carbs_g",
+    "dietary_fiber_g",
+    "sugars_g",
+    "cholesterol_mg",
+    "sodium_mg",
+    "iron_mg",
+)
+
+_OZ_TO_G = 28.349523125
+_FL_OZ_TO_G = 29.5735295625
+_MAX_FOOD_NAME_LEN = 20
+_ZERO_IV = bytes(16)
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+class CosoriScaleError(Exception):
+    """Base error for Cosori scale communication failures."""
+
+
+class CosoriConnectionError(CosoriScaleError):
+    """Raised when BLE connection or characteristic discovery fails."""
+
+
+class CosoriNotConnectedError(CosoriScaleError):
+    """Raised when a command is attempted while disconnected."""
+
+
+class CosoriProtocolError(CosoriScaleError):
+    """Raised when a VSV3 frame or handshake response is invalid."""
+
+
+class CosoriTimeoutError(CosoriScaleError):
+    """Raised when awaiting a VSV3 response times out."""
+
+
+# ---------------------------------------------------------------------------
+# Pure Framing Helpers
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class VSV3Frame:
+    """Decoded outer VSV3 physical frame (payload still raw/encrypted)."""
+
+    flags: int
+    sequence: int
+    command: int
+    key_type: int
+    payload: bytes
+    raw: bytes
+    command_version: int = CMD_VERSION
+    sub_index: int = 0
+
+    @property
+    def is_response(self) -> bool:
+        """True if this frame is a reply/ACK (flags bit 0x10 set)."""
+        return bool(self.flags & 0x10)
+
+    @property
+    def checksum_ok(self) -> bool:
+        """True if the outer additive checksum is valid."""
+        return checksum_ok(self.raw)
+
+
+def checksum_byte(frame_with_zero_checksum: bytes | bytearray) -> int:
+    """Compute byte 5 for a frame whose byte 5 is currently 0x00."""
+    return (0xFF - (sum(frame_with_zero_checksum) & 0xFF)) & 0xFF
+
+
+def checksum_ok(frame: bytes | bytearray) -> bool:
+    """Validate that sum(frame) mod 256 == 0xFF and length >= 11."""
+    return len(frame) >= MIN_FRAME_LEN and (sum(frame) & 0xFF) == 0xFF
+
+
+def build_frame(
+    *,
+    command: int,
+    sequence: int,
+    payload: bytes = b"",
+    key_type: int = 1,
+    flags: int = FLAGS_REQUEST,
+    command_version: int = CMD_VERSION,
+    sub_index: int = 0,
+) -> bytes:
+    """Build a complete VSV3 physical frame with header and checksum."""
+    length_field = 5 + len(payload)
+    frame = bytearray(MIN_FRAME_LEN + len(payload))
+    frame[0] = FRAME_MAGIC
+    frame[1] = flags & 0xFF
+    frame[2] = sequence & 0xFF
+    frame[3:5] = length_field.to_bytes(2, "little")
+    frame[5] = 0
+    frame[6] = command_version & 0xFF
+    frame[7:9] = command.to_bytes(2, "little")
+    frame[9] = sub_index & 0xFF
+    frame[10] = key_type & 0xFF
+    frame[11:] = payload
+    frame[5] = checksum_byte(frame)
+    return bytes(frame)
+
+
+def decode_frame(raw: bytes) -> VSV3Frame:
+    """Decode a complete VSV3 physical frame without decrypting its payload."""
+    if len(raw) < MIN_FRAME_LEN:
+        raise ValueError(f"VSV3 frame is too short ({len(raw)} bytes)")
+    if raw[0] != FRAME_MAGIC:
+        raise ValueError(f"VSV3 frame does not start with 0xA5 (got 0x{raw[0]:02X})")
+
+    expected_len = int.from_bytes(raw[3:5], "little") + 6
+    if len(raw) != expected_len:
+        raise ValueError(
+            f"VSV3 frame length mismatch: got {len(raw)}, expected {expected_len}"
+        )
+
+    return VSV3Frame(
+        flags=raw[1],
+        sequence=raw[2],
+        command=int.from_bytes(raw[7:9], "little"),
+        key_type=raw[10],
+        payload=bytes(raw[11:]),
+        raw=bytes(raw),
+        command_version=raw[6],
+        sub_index=raw[9],
+    )
+
+
+def pop_frames(buffer: bytearray) -> list[bytes]:
+    """Extract all complete VSV3 frames from a streaming RX buffer."""
+    frames: list[bytes] = []
+    while buffer:
+        try:
+            start = buffer.index(FRAME_MAGIC)
+        except ValueError:
+            buffer.clear()
+            break
+
+        if start:
+            del buffer[:start]
+
+        if len(buffer) < 6:
+            break
+
+        length_field = int.from_bytes(buffer[3:5], "little")
+        total = length_field + 6
+        if total < MIN_FRAME_LEN or total > MAX_FRAME_LEN:
+            del buffer[0]
+            continue
+
+        if len(buffer) < total:
+            break
+
+        frames.append(bytes(buffer[:total]))
+        del buffer[:total]
+
+    return frames
+
+
+# ---------------------------------------------------------------------------
+# Pure Crypto & MAC Helpers
+# ---------------------------------------------------------------------------
+def is_mac_address(value: str) -> bool:
+    """Return True if value looks like a 6-byte Bluetooth MAC address."""
+    clean = value.replace(":", "").replace("-", "").strip()
+    if len(clean) != 12:
+        return False
+    try:
+        bytes.fromhex(clean)
+    except ValueError:
+        return False
+    return True
+
+
+def parse_mac_reversed(mac_address: str) -> bytes:
+    """Validate a 6-byte MAC address string and return reversed raw bytes."""
+    clean = mac_address.replace(":", "").replace("-", "").strip()
+    if len(clean) != 12:
+        raise ValueError(f"Invalid Bluetooth MAC address: {mac_address!r}")
+    try:
+        raw = bytes.fromhex(clean)
+    except ValueError as err:
+        raise ValueError(f"Invalid Bluetooth MAC address: {mac_address!r}") from err
+    return raw[::-1]
+
+
+def derive_k1(shared_secret: int, reversed_raw_mac: bytes) -> bytes:
+    """Derive the 16-byte VSV3 K1 session key."""
+    material = str(shared_secret).encode("ascii") + b"," + reversed_raw_mac
+    return hashlib.sha256(material).digest()[:16]
+
+
+def aes_encrypt(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    """AES-128-CBC encrypt with PKCS7 padding."""
+    if not plaintext:
+        return b""
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
+
+
+def aes_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
+    """AES-128-CBC decrypt with PKCS7 padding."""
+    if not ciphertext:
+        return b""
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    padded = decryptor.update(ciphertext) + decryptor.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return unpadder.update(padded) + unpadder.finalize()
+
+
+def _is_prime(value: int) -> bool:
+    if value < 2:
+        return False
+    if value % 2 == 0:
+        return value == 2
+    divisor = 3
+    limit = math.isqrt(value)
+    while divisor <= limit:
+        if value % divisor == 0:
+            return False
+        divisor += 2
+    return True
+
+
+def random_prime(low: int = 40000, high: int = 46340) -> int:
+    """Generate a random prime in the VSV3 LOW_SECURITY Diffie-Hellman range."""
+    rng = secrets.SystemRandom()
+    while True:
+        candidate = rng.randint(low, high)
+        if _is_prime(candidate):
+            return candidate
+
+
+def _local_tz_byte() -> int:
+    try:
+        time.tzset()
+    except AttributeError:
+        pass
+    offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta()
+    return int(offset.total_seconds() / 3600) & 0xFF
+
+
+def build_key_negotiation_payload(
+    reversed_mac: bytes,
+    prime: int,
+    base: int,
+    client_public: int,
+    *,
+    epoch: int | None = None,
+    tz_byte: int | None = None,
+) -> bytes:
+    """Build plaintext payload for CMD_KEY_NEGOTIATION (0x4201)."""
+    ts = (int(time.time()) if epoch is None else epoch) & 0xFFFFFFFF
+    tz = (_local_tz_byte() if tz_byte is None else tz_byte) & 0xFF
+    return (
+        ts.to_bytes(4, "little")
+        + bytes([tz, len(reversed_mac)])
+        + reversed_mac
+        + prime.to_bytes(2, "little")
+        + bytes([base & 0xFF])
+        + client_public.to_bytes(2, "little")
+    )
+
+
+def build_bind_payload(reversed_mac: bytes, session_iv: bytes) -> bytes:
+    """Build plaintext payload for CMD_BIND (0x4202)."""
+    if len(session_iv) != 16:
+        raise ValueError(f"session_iv must be 16 bytes, got {len(session_iv)}")
+    return bytes([len(reversed_mac)]) + reversed_mac + bytes([len(session_iv)]) + session_iv
+
+
+# ---------------------------------------------------------------------------
+# Nutrition, Weight & Button Codecs
+# ---------------------------------------------------------------------------
+def _u24le(data: bytes) -> int:
+    if len(data) != 3:
+        raise ValueError("uint24 requires exactly 3 bytes")
+    return data[0] | (data[1] << 8) | (data[2] << 16)
+
+
+def _put_u24le(value: int) -> bytes:
+    if not 0 <= value <= 0xFFFFFF:
+        raise ValueError(f"Value {value} does not fit in uint24")
+    return bytes((value & 0xFF, (value >> 8) & 0xFF, (value >> 16) & 0xFF))
+
+
+def _tenths(value: float) -> int:
+    return max(0, int(round(float(value) * 10.0)))
+
+
+@dataclass(frozen=True, slots=True)
+class NutritionValues:
+    """Absolute nutrition totals displayed on the scale (11 fields)."""
+
+    calories_kcal: float = 0.0
+    protein_g: float = 0.0
+    total_fat_g: float = 0.0
+    saturated_fat_g: float = 0.0
+    trans_fat_g: float = 0.0
+    total_carbs_g: float = 0.0
+    dietary_fiber_g: float = 0.0
+    sugars_g: float = 0.0
+    cholesterol_mg: float = 0.0
+    sodium_mg: float = 0.0
+    iron_mg: float = 0.0
+
+    def as_dict(self) -> dict[str, float]:
+        """Return a serializable dictionary of nutrient values."""
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class NutritionProfile:
+    """Per-100g nutrition profile for a food item."""
+
+    name: str = "Food"
+    calories_100g: float = 0.0
+    carbs_100g: float = 0.0
+    protein_100g: float = 0.0
+    fat_100g: float = 0.0
+    salt_100g: float = 0.0
+    sodium_mg_100g: float | None = None
+    saturated_fat_100g: float = 0.0
+    trans_fat_100g: float = 0.0
+    fiber_100g: float = 0.0
+    sugars_100g: float = 0.0
+    cholesterol_mg_100g: float = 0.0
+    iron_mg_100g: float = 0.0
+
+    @property
+    def effective_sodium_mg_100g(self) -> float:
+        """Sodium in mg per 100g (converts UK salt g -> sodium mg via * 400)."""
+        if self.sodium_mg_100g is not None:
+            return self.sodium_mg_100g
+        return self.salt_100g * 400.0
+
+    def scaled_for_weight(self, weight_g: float) -> NutritionValues:
+        """Scale all per-100g nutrients to the given weight in grams."""
+        factor = max(0.0, float(weight_g)) / 100.0
+        return NutritionValues(
+            calories_kcal=self.calories_100g * factor,
+            protein_g=self.protein_100g * factor,
+            total_fat_g=self.fat_100g * factor,
+            saturated_fat_g=self.saturated_fat_100g * factor,
+            trans_fat_g=self.trans_fat_100g * factor,
+            total_carbs_g=self.carbs_100g * factor,
+            dietary_fiber_g=self.fiber_100g * factor,
+            sugars_g=self.sugars_100g * factor,
+            cholesterol_mg=self.cholesterol_mg_100g * factor,
+            sodium_mg=self.effective_sodium_mg_100g * factor,
+            iron_mg=self.iron_mg_100g * factor,
+        )
+
+
+def encode_nutrition(values: NutritionValues) -> bytes:
+    """Encode 11 nutrient totals into the fixed 33-byte scale nutrition block."""
+    mapping = values.as_dict()
+    out = bytearray()
+    for name in NUTRIENT_ORDER:
+        out += _put_u24le(_tenths(mapping[name]))
+    return bytes(out)
+
+
+def decode_nutrition(data: bytes) -> NutritionValues:
+    """Decode a 33-byte scale nutrition block into NutritionValues."""
+    if len(data) != 33:
+        raise ValueError(f"Nutrition block must be 33 bytes, got {len(data)}")
+    values = [_u24le(data[i : i + 3]) / 10.0 for i in range(0, 33, 3)]
+    return NutritionValues(**dict(zip(NUTRIENT_ORDER, values, strict=True)))
+
+
+def encode_food_context(name: str, nutrition: NutritionValues) -> bytes:
+    """Encode plaintext payload for CMD_SET_FOOD_CONTEXT (0x4444)."""
+    encoded_name = name[:_MAX_FOOD_NAME_LEN].encode("utf-8")
+    return bytes([len(encoded_name)]) + encoded_name + encode_nutrition(nutrition)
+
+
+def decode_food_context(data: bytes) -> tuple[str, NutritionValues]:
+    """Decode plaintext payload from CMD_SET_FOOD_CONTEXT (0x4444)."""
+    if not data:
+        raise ValueError("Food context payload is empty")
+    name_len = data[0]
+    expected = 1 + name_len + 33
+    if len(data) != expected:
+        raise ValueError(
+            f"Food context payload length mismatch: got {len(data)}, expected {expected}"
+        )
+    name = data[1 : 1 + name_len].decode("utf-8", "replace")
+    nutrition = decode_nutrition(data[1 + name_len : expected])
+    return name, nutrition
+
+
+@dataclass(frozen=True, slots=True)
+class Measurement:
+    """Decoded live weight/volume reading from CMD_LIVE_MEASUREMENT (0xA187)."""
+
+    value: float
+    unit: str
+    weight_g: float
+    stable: bool
+    raw_unit_code: int
+
+
+def parse_measurement(payload: bytes) -> Measurement:
+    """Parse the 7-byte measurement payload from 0xA187 (or prefix of 0xA188)."""
+    if len(payload) < 7:
+        raise ValueError(f"Measurement payload is too short ({len(payload)} bytes)")
+    raw = _u24le(payload[1:4])
+    code = int.from_bytes(payload[4:6], "little")
+    unit = WEIGHT_UNIT_CODES.get(code, f"0x{code:04x}")
+    divisor = 10.0 if unit in {"g", "mL water", "mL milk"} else 100.0
+    value = raw / divisor
+    if payload[0] == 1:
+        value = -value
+
+    if unit in {"g", "mL water", "mL milk"}:
+        weight_g = value
+    elif unit == "oz":
+        weight_g = value * _OZ_TO_G
+    elif unit in {"fl oz water", "fl oz milk"}:
+        weight_g = value * _FL_OZ_TO_G
+    else:
+        weight_g = value
+
+    return Measurement(
+        value=value,
+        unit=unit,
+        weight_g=weight_g,
+        stable=payload[6] == 1,
+        raw_unit_code=code,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ButtonEvent:
+    """Decoded physical button report from CMD_BUTTON_REPORT (0x444A)."""
+
+    tick: bool
+    left: bool
+    right: bool
+
+
+def parse_button_event(payload: bytes) -> ButtonEvent:
+    """Parse the 3-byte button report payload from 0x444A."""
+    if len(payload) < 3:
+        raise ValueError(f"Button report payload is too short ({len(payload)} bytes)")
+    return ButtonEvent(
+        tick=payload[0] == 1,
+        left=payload[1] == 1,
+        right=payload[2] == 1,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Async BLE Client
+# ---------------------------------------------------------------------------
+class CosoriScaleClient:
+    """Async Bleak client for the Cosori Smart Nutrition Scale (VSV3)."""
+
+    def __init__(
+        self,
+        device_or_address: str | BLEDevice,
+        *,
+        mac_address: str | None = None,
+        on_tick_confirm: Callable[[float], Any] | None = None,
+        on_weight: Callable[[Measurement], Any] | None = None,
+        on_disconnect: Callable[[], Any] | None = None,
+        keepalive_interval: float = 0.5,
+    ) -> None:
+        self._device_or_address = device_or_address
+        self._mac_address = self._resolve_mac_address(device_or_address, mac_address)
+        self._mac_reversed = parse_mac_reversed(self._mac_address)
+
+        self._on_tick_confirm = on_tick_confirm
+        self._on_weight = on_weight
+        self._on_disconnect = on_disconnect
+        self._keepalive_interval = keepalive_interval
+
+        # Public telemetry state
+        self.latest_weight_g: float | None = None
+        self.is_stable: bool = False
+        self.latest_unit: str | None = None
+        self.last_updated: dt.datetime | None = None
+        self.battery_percent: int | None = None
+
+        # BLE & session state
+        self._client: BleakClient | None = None
+        self._write_char: Any = None
+        self._sequence: int = 0
+        self._rx_buffer = bytearray()
+        self._pending: dict[tuple[int, int], asyncio.Future[bytes]] = {}
+        self._command_lock = asyncio.Lock()
+        self._k1: bytes | None = None
+        self._session_iv: bytes | None = None
+
+        # Active nutrition display state
+        self._active_profile: NutritionProfile | None = None
+        self._weight_changed_event = asyncio.Event()
+        self._nutrition_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    @staticmethod
+    def _resolve_mac_address(
+        device_or_address: str | BLEDevice,
+        mac_address: str | None,
+    ) -> str:
+        if mac_address is not None:
+            parse_mac_reversed(mac_address)
+            return mac_address.upper()
+
+        addr = (
+            device_or_address.address
+            if isinstance(device_or_address, BLEDevice)
+            else device_or_address
+        )
+        if is_mac_address(addr):
+            return addr.upper()
+
+        raise ValueError(
+            f"Cannot derive a 6-byte Bluetooth MAC address from {addr!r}. "
+            "macOS CoreBluetooth hides real MAC addresses behind UUIDs; pass "
+            "mac_address='AA:BB:CC:DD:EE:FF' (your scale's real MAC) explicitly."
+        )
+
+    @property
+    def connected(self) -> bool:
+        """True if BLE is currently connected."""
+        return bool(self._client and self._client.is_connected)
+
+    @property
+    def active_profile(self) -> NutritionProfile | None:
+        """The currently displayed per-100g nutrition profile, if any."""
+        return self._active_profile
+
+    async def __aenter__(self) -> CosoriScaleClient:
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.disconnect()
+
+    @classmethod
+    async def discover(
+        cls,
+        *,
+        timeout: float = 10.0,
+        name_substring: str = "COSORI",
+    ) -> BLEDevice | None:
+        """Scan for a nearby Cosori nutrition scale by service UUID or name."""
+        devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
+        needle = name_substring.lower()
+        svc_lower = SERVICE_UUID.lower()
+
+        for dev, adv in devices.values():
+            uuids = [u.lower() for u in (adv.service_uuids or [])]
+            if svc_lower in uuids:
+                return dev
+            name = (dev.name or adv.local_name or "").lower()
+            if needle and needle in name:
+                return dev
+        return None
+
+    async def connect(self, *, timeout: float = 10.0) -> None:
+        """Connect, subscribe to notifications, run VSV3 handshake, and init."""
+        if self.connected:
+            return
+
+        client = BleakClient(
+            self._device_or_address,
+            disconnected_callback=self._handle_disconnect,
+            timeout=timeout,
+        )
+        try:
+            await client.connect()
+        except Exception as err:
+            raise CosoriConnectionError(str(err)) from err
+
+        self._client = client
+
+        backend = getattr(client, "_backend", None)
+        acquire_mtu = getattr(backend, "_acquire_mtu", None)
+        if acquire_mtu is not None:
+            try:
+                await acquire_mtu()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Could not explicitly acquire BLE MTU", exc_info=True)
+
+        notify_char = client.services.get_characteristic(NOTIFY_UUID)
+        write_char = client.services.get_characteristic(WRITE_UUID)
+        if notify_char is None or write_char is None:
+            await client.disconnect()
+            self._client = None
+            raise CosoriConnectionError(
+                "Expected VSV3 FFF1/FFF2 characteristics not found"
+            )
+
+        self._write_char = write_char
+        self._rx_buffer.clear()
+        self._pending.clear()
+        self._sequence = 0
+        self._k1 = None
+        self._session_iv = None
+
+        try:
+            await client.start_notify(notify_char, self._notification_handler)
+            await self._handshake()
+        except Exception:
+            await self.disconnect()
+            raise
+
+        await self._post_connect_init()
+
+    async def connect_with_retry(
+        self,
+        *,
+        max_attempts: int = 0,
+        retry_delay: float = 3.0,
+        timeout: float = 10.0,
+    ) -> None:
+        """Retry connecting until successful (max_attempts=0 retries forever)."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                await self.connect(timeout=timeout)
+                return
+            except Exception as err:
+                if max_attempts and attempt >= max_attempts:
+                    raise
+                _LOGGER.warning(
+                    "Scale connect attempt %d failed (%s); retrying in %.1fs",
+                    attempt,
+                    err,
+                    retry_delay,
+                )
+                await asyncio.sleep(retry_delay)
+
+    async def disconnect(self) -> None:
+        """Stop background tasks, clear ephemeral keys, and disconnect BLE."""
+        self._stop_nutrition_task()
+        self._active_profile = None
+
+        client = self._client
+        self._client = None
+        self._write_char = None
+        self._k1 = None
+        self._session_iv = None
+        self._cancel_pending()
+
+        if client and client.is_connected:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("BLE disconnect failed", exc_info=True)
+
+    async def send_nutrition_profile(
+        self,
+        calories_100g: float,
+        carbs_100g: float,
+        protein_100g: float,
+        fat_100g: float,
+        salt_100g: float,
+        *,
+        name: str = "Food",
+        sodium_mg_100g: float | None = None,
+        saturated_fat_100g: float = 0.0,
+        trans_fat_100g: float = 0.0,
+        fiber_100g: float = 0.0,
+        sugars_100g: float = 0.0,
+        cholesterol_mg_100g: float = 0.0,
+        iron_mg_100g: float = 0.0,
+    ) -> NutritionProfile:
+        """Activate nutrition display mode and stream live macro updates."""
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        profile = NutritionProfile(
+            name=name,
+            calories_100g=calories_100g,
+            carbs_100g=carbs_100g,
+            protein_100g=protein_100g,
+            fat_100g=fat_100g,
+            salt_100g=salt_100g,
+            sodium_mg_100g=sodium_mg_100g,
+            saturated_fat_100g=saturated_fat_100g,
+            trans_fat_100g=trans_fat_100g,
+            fiber_100g=fiber_100g,
+            sugars_100g=sugars_100g,
+            cholesterol_mg_100g=cholesterol_mg_100g,
+            iron_mg_100g=iron_mg_100g,
+        )
+
+        self._active_profile = profile
+        await self.request(CMD_SET_SAVE_STATE, b"\x01", response_optional=True, timeout=3.0)
+        await self._push_food_context(profile, self.latest_weight_g or 0.0)
+        self._ensure_nutrition_task()
+        return profile
+
+    async def clear_nutrition_profile(self) -> None:
+        """Stop live nutrition display updates and exit foreground display mode."""
+        self._active_profile = None
+        self._stop_nutrition_task()
+        if self.connected:
+            try:
+                await self.request(
+                    CMD_SET_SAVE_STATE,
+                    b"\x00",
+                    response_optional=True,
+                    timeout=2.0,
+                )
+            except CosoriScaleError:
+                _LOGGER.debug("Failed sending 0x444C=0x00 clear state", exc_info=True)
+
+    async def request(
+        self,
+        command: int,
+        payload: bytes = b"",
+        *,
+        key_type: int = 1,
+        timeout: float = 6.0,
+        response_optional: bool = False,
+        flags: int = FLAGS_REQUEST,
+    ) -> bytes:
+        """Send a serialized VSV3 request and await its matching response."""
+        if not self.connected or self._write_char is None:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        async with self._command_lock:
+            seq = self._next_sequence()
+            frame = self._build_outbound_frame(
+                command=command,
+                sequence=seq,
+                payload=payload,
+                key_type=key_type,
+                flags=flags,
+            )
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[bytes] = loop.create_future()
+            key = (command, seq)
+            self._pending[key] = future
+
+            try:
+                await self._write_frame(frame)
+                try:
+                    return await asyncio.wait_for(future, timeout=timeout)
+                except TimeoutError as err:
+                    if response_optional:
+                        return b""
+                    raise CosoriTimeoutError(
+                        f"Timed out waiting for response to 0x{command:04X}"
+                    ) from err
+            finally:
+                self._pending.pop(key, None)
+
+    async def send_frame(
+        self,
+        command: int,
+        payload: bytes = b"",
+        *,
+        key_type: int = 1,
+        flags: int = FLAGS_PUSH,
+    ) -> None:
+        """Send a VSV3 frame without waiting for a response."""
+        if not self.connected or self._write_char is None:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        async with self._command_lock:
+            seq = self._next_sequence()
+            frame = self._build_outbound_frame(
+                command=command,
+                sequence=seq,
+                payload=payload,
+                key_type=key_type,
+                flags=flags,
+            )
+            await self._write_frame(frame)
+
+    # ------------------------------------------------------------------
+    # Internal Protocol & Handshake
+    # ------------------------------------------------------------------
+    async def _handshake(self) -> None:
+        rng = secrets.SystemRandom()
+        prime = random_prime()
+        base = rng.randint(10, 100)
+        private = rng.randint(5, 20)
+        public = pow(base, private, prime)
+
+        key_payload = build_key_negotiation_payload(
+            self._mac_reversed,
+            prime,
+            base,
+            public,
+        )
+        response = await self.request(
+            CMD_KEY_NEGOTIATION,
+            key_payload,
+            key_type=0,
+            timeout=8.0,
+        )
+        if len(response) < 4 or response[0] != 0:
+            raise CosoriProtocolError(f"VSV3 0x4201 failed: {response.hex()}")
+
+        mac_len = response[1]
+        if len(response) < 2 + mac_len + 2:
+            raise CosoriProtocolError("Malformed VSV3 0x4201 response")
+
+        resp_mac = response[2 : 2 + mac_len]
+        if resp_mac != self._mac_reversed:
+            raise CosoriProtocolError(
+                f"VSV3 0x4201 MAC mismatch: got {resp_mac.hex()}, "
+                f"expected {self._mac_reversed.hex()}"
+            )
+
+        device_public = int.from_bytes(response[2 + mac_len : 4 + mac_len], "little")
+        shared = pow(device_public, private, prime)
+        self._k1 = derive_k1(shared, self._mac_reversed)
+
+        self._session_iv = os.urandom(16)
+        bind_payload = build_bind_payload(self._mac_reversed, self._session_iv)
+        bind_response = await self.request(
+            CMD_BIND,
+            bind_payload,
+            key_type=1,
+            timeout=8.0,
+        )
+        if not bind_response or bind_response[0] != 0:
+            raise CosoriProtocolError(f"VSV3 0x4202 bind failed: {bind_response.hex()}")
+
+        _LOGGER.info("VSV3 handshake complete for %s", self._mac_address)
+
+    async def _post_connect_init(self) -> None:
+        # 1. Query initial status (weight, unit, stable)
+        try:
+            status = await self.request(CMD_QUERY_STATUS, timeout=3.0)
+            if len(status) >= 7:
+                self._apply_measurement(parse_measurement(status[:7]))
+        except CosoriScaleError:
+            _LOGGER.debug("Initial 0xA188 status query failed", exc_info=True)
+
+        # 2. Sync timestamp + timezone (triggers live 0xA187 streaming)
+        try:
+            epoch = int(time.time()) & 0xFFFFFFFF
+            ts_payload = epoch.to_bytes(4, "little") + bytes([_local_tz_byte()])
+            await self.request(
+                CMD_SET_TIME,
+                ts_payload,
+                response_optional=True,
+                timeout=3.0,
+            )
+        except CosoriScaleError:
+            _LOGGER.debug("0xA081 time sync failed", exc_info=True)
+
+        # 3. Query battery level
+        try:
+            bat = await self.request(CMD_QUERY_BATTERY, timeout=3.0)
+            if bat:
+                self.battery_percent = bat[0]
+        except CosoriScaleError:
+            _LOGGER.debug("0xA100 battery query failed", exc_info=True)
+
+    def _build_outbound_frame(
+        self,
+        *,
+        command: int,
+        sequence: int,
+        payload: bytes,
+        key_type: int,
+        flags: int,
+    ) -> bytes:
+        encrypted = self._encrypt_payload(command, payload, key_type)
+        return build_frame(
+            command=command,
+            sequence=sequence,
+            payload=encrypted,
+            key_type=key_type,
+            flags=flags,
+        )
+
+    def _encrypt_payload(self, command: int, payload: bytes, key_type: int) -> bytes:
+        if key_type == 0 or not payload:
+            return payload
+        if key_type != 1:
+            raise CosoriProtocolError(f"Unsupported outbound key type K{key_type}")
+        if self._k1 is None:
+            raise CosoriProtocolError("VSV3 K1 key is not established")
+        iv = _ZERO_IV if command == CMD_BIND else self._session_iv
+        if iv is None:
+            raise CosoriProtocolError("VSV3 session IV is not established")
+        return aes_encrypt(self._k1, iv, payload)
+
+    def _decrypt_payload(self, payload: bytes, key_type: int) -> bytes:
+        if key_type == 0 or not payload:
+            return payload
+        if key_type != 1:
+            raise CosoriProtocolError(f"Unsupported inbound key type K{key_type}")
+        if self._k1 is None or self._session_iv is None:
+            raise CosoriProtocolError("VSV3 session keys are not established")
+        return aes_decrypt(self._k1, self._session_iv, payload)
+
+    def _next_sequence(self) -> int:
+        seq = self._sequence & 0xFF
+        self._sequence = (self._sequence + 1) & 0xFF
+        return seq
+
+    async def _write_frame(self, frame: bytes) -> None:
+        if self._client is None or self._write_char is None:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        sizes: list[int] = []
+        try:
+            char_max = int(self._write_char.max_write_without_response_size)
+            if char_max > 0:
+                sizes.append(char_max)
+        except Exception:  # noqa: BLE001
+            pass
+
+        mtu = int(getattr(self._client, "mtu_size", 0) or 0)
+        if mtu >= 23:
+            sizes.append(mtu - 3)
+
+        chunk_size = min(min(sizes), 244) if sizes else 20
+        if chunk_size < 20:
+            chunk_size = 20
+
+        try:
+            for offset in range(0, len(frame), chunk_size):
+                await self._client.write_gatt_char(
+                    self._write_char,
+                    frame[offset : offset + chunk_size],
+                    response=False,
+                )
+                await asyncio.sleep(0)
+        except Exception as err:
+            raise CosoriConnectionError(str(err)) from err
+
+    def _notification_handler(self, _sender: Any, data: bytearray) -> None:
+        self._rx_buffer.extend(bytes(data))
+        for raw in pop_frames(self._rx_buffer):
+            try:
+                self._handle_frame(raw)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Failed to process VSV3 frame", exc_info=True)
+
+    def _handle_frame(self, raw: bytes) -> None:
+        decoded = decode_frame(raw)
+        if not checksum_ok(raw):
+            raise CosoriProtocolError("Invalid VSV3 checksum")
+
+        payload = self._decrypt_payload(decoded.payload, decoded.key_type)
+
+        if decoded.is_response:
+            future = self._pending.get((decoded.command, decoded.sequence))
+            if future is not None and not future.done():
+                future.set_result(payload)
+            return
+
+        if decoded.command == CMD_LIVE_MEASUREMENT:
+            meas = parse_measurement(payload)
+            prev_weight = self.latest_weight_g
+            self._apply_measurement(meas)
+            if self._active_profile is not None and meas.weight_g != prev_weight:
+                self._weight_changed_event.set()
+            if self._on_weight is not None:
+                self._dispatch_callback(self._on_weight, meas)
+        elif decoded.command == CMD_BUTTON_REPORT:
+            event = parse_button_event(payload)
+            if event.tick:
+                final_weight_g = (
+                    self.latest_weight_g if self.latest_weight_g is not None else 0.0
+                )
+                _LOGGER.info("Tick button pressed (final weight: %.1fg)", final_weight_g)
+                if self._active_profile is not None:
+                    self._spawn_bg(self.clear_nutrition_profile())
+                if self._on_tick_confirm is not None:
+                    self._dispatch_callback(self._on_tick_confirm, final_weight_g)
+        elif decoded.command == CMD_UNIT_REPORT and len(payload) >= 2:
+            code = int.from_bytes(payload[:2], "little")
+            # 0xA182 reports unit in wire order matching UNIT_PAYLOADS (swap byte order)
+            unit_key = int.from_bytes(bytes([payload[1], payload[0]]), "little")
+            unit = WEIGHT_UNIT_CODES.get(unit_key) or WEIGHT_UNIT_CODES.get(code)
+            if unit is not None:
+                self.latest_unit = unit
+
+    def _apply_measurement(self, meas: Measurement) -> None:
+        self.latest_weight_g = meas.weight_g
+        self.is_stable = meas.stable
+        self.latest_unit = meas.unit
+        self.last_updated = dt.datetime.now(dt.timezone.utc)
+
+    # ------------------------------------------------------------------
+    # Coalesced Nutrition Display Updater
+    # ------------------------------------------------------------------
+    async def _push_food_context(
+        self,
+        profile: NutritionProfile,
+        weight_g: float,
+    ) -> None:
+        scaled = profile.scaled_for_weight(weight_g)
+        payload = encode_food_context(profile.name, scaled)
+        await self.send_frame(
+            CMD_SET_FOOD_CONTEXT,
+            payload,
+            key_type=1,
+            flags=FLAGS_PUSH,
+        )
+
+    def _ensure_nutrition_task(self) -> None:
+        if self._nutrition_task is None or self._nutrition_task.done():
+            self._weight_changed_event.clear()
+            self._nutrition_task = asyncio.create_task(self._nutrition_push_loop())
+
+    def _stop_nutrition_task(self) -> None:
+        if self._nutrition_task is not None and not self._nutrition_task.done():
+            self._nutrition_task.cancel()
+        self._nutrition_task = None
+
+    async def _nutrition_push_loop(self) -> None:
+        try:
+            while self._active_profile is not None and self.connected:
+                try:
+                    await asyncio.wait_for(
+                        self._weight_changed_event.wait(),
+                        timeout=self._keepalive_interval,
+                    )
+                    self._weight_changed_event.clear()
+                except TimeoutError:
+                    pass
+
+                profile = self._active_profile
+                if profile is None or not self.connected:
+                    break
+                try:
+                    await self._push_food_context(profile, self.latest_weight_g or 0.0)
+                except CosoriScaleError:
+                    _LOGGER.debug("Nutrition display push failed", exc_info=True)
+        except asyncio.CancelledError:
+            pass
+
+    # ------------------------------------------------------------------
+    # Disconnect & Callback Helpers
+    # ------------------------------------------------------------------
+    def _dispatch_callback(self, callback: Callable[..., Any], *args: Any) -> None:
+        result = callback(*args)
+        if inspect.isawaitable(result):
+            self._spawn_bg(result)  # type: ignore[arg-type]
+
+    def _spawn_bg(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._bg_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                _LOGGER.error("Unhandled exception in background scale task", exc_info=exc)
+
+        task.add_done_callback(_on_done)
+
+    def _cancel_pending(self) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.cancel()
+        self._pending.clear()
+
+    def _handle_disconnect(self, _client: BleakClient) -> None:
+        self._stop_nutrition_task()
+        self._client = None
+        self._write_char = None
+        self._k1 = None
+        self._session_iv = None
+        self._cancel_pending()
+        if self._on_disconnect is not None:
+            self._dispatch_callback(self._on_disconnect)

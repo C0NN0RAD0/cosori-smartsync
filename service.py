@@ -1,0 +1,504 @@
+"""FastAPI bridge service connecting the Cosori Smart Nutrition Scale to SparkyFitness.
+
+Exposes:
+- GET  /status  : Live scale state, active food, dry-run flag, and last event.
+- POST /scan    : Look up a barcode via SparkyFitness and push macros to the scale.
+- POST /clear   : Clear the active food context from the scale display.
+
+Also runs:
+- An optional background BLE reconnect loop (`CosoriScaleClient`).
+- An optional `stdin` barcode listener for testing on macOS or USB/HID scanners.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+import datetime as dt
+import logging
+import os
+import sys
+from typing import Any
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from scale_client import CosoriScaleClient
+from sparky_client import SparkyClient, SparkyError, SparkyFood
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _parse_bool(value: str | None, default: bool) -> bool:
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def infer_meal_type(now: dt.datetime | None = None) -> str:
+    """Choose a default SparkyFitness meal type from the local hour."""
+    hour = (now or dt.datetime.now().astimezone()).hour
+    if hour < 11:
+        return "Breakfast"
+    if 11 <= hour < 15:
+        return "Lunch"
+    if 17 <= hour < 21:
+        return "Dinner"
+    return "Snacks"
+
+
+@dataclass(slots=True)
+class BridgeConfig:
+    """Runtime configuration loaded from environment variables / `.env`."""
+
+    sparky_url: str = ""
+    sparky_token: str = ""
+    sparky_verify_ssl: bool = True
+    sparky_barcode_provider_id: str | None = None
+    cosori_address: str | None = None
+    cosori_mac: str | None = None
+    dry_run: bool = True
+    default_meal_type: str = "auto"
+    entry_note: str = "Logged via Cosori Smart Scale"
+    min_weight_g: float = 1.0
+    stale_reading_seconds: float = 10.0
+    reconnect_delay_seconds: float = 3.0
+    enable_stdin: bool = True
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    @classmethod
+    def from_env(cls) -> BridgeConfig:
+        load_dotenv()
+        return cls(
+            sparky_url=os.environ.get("SPARKY_URL", "").strip(),
+            sparky_token=os.environ.get("SPARKY_TOKEN", "").strip(),
+            sparky_verify_ssl=_parse_bool(os.environ.get("SPARKY_VERIFY_SSL"), True),
+            sparky_barcode_provider_id=(
+                os.environ.get("SPARKY_BARCODE_PROVIDER_ID", "").strip() or None
+            ),
+            cosori_address=os.environ.get("COSORI_ADDRESS", "").strip() or None,
+            cosori_mac=os.environ.get("COSORI_MAC", "").strip() or None,
+            dry_run=_parse_bool(os.environ.get("DRY_RUN"), True),
+            default_meal_type=os.environ.get("DEFAULT_MEAL_TYPE", "auto").strip() or "auto",
+            entry_note=(
+                os.environ["ENTRY_NOTE"].strip()
+                if "ENTRY_NOTE" in os.environ
+                else "Logged via Cosori Smart Scale"
+            ),
+            min_weight_g=float(os.environ.get("MIN_WEIGHT_G", "1.0")),
+            stale_reading_seconds=float(os.environ.get("STALE_READING_SECONDS", "10.0")),
+            reconnect_delay_seconds=float(os.environ.get("RECONNECT_DELAY_SECONDS", "3.0")),
+            enable_stdin=_parse_bool(os.environ.get("ENABLE_STDIN"), True),
+            host=os.environ.get("HOST", "0.0.0.0").strip() or "0.0.0.0",
+            port=int(os.environ.get("PORT", "8000")),
+        )
+
+
+class BridgeOrchestrator:
+    """Coordinates barcode lookups, scale display updates, and tick confirmations."""
+
+    def __init__(
+        self,
+        sparky: SparkyClient,
+        config: BridgeConfig,
+        *,
+        scale: CosoriScaleClient | Any | None = None,
+        auto_connect: bool = True,
+    ) -> None:
+        self.sparky = sparky
+        self.config = config
+        self.scale: Any | None = scale
+        self._auto_connect = auto_connect
+
+        self.active_food: SparkyFood | None = None
+        self.active_meal_type: str | None = None
+        self.active_notes: str | None = None
+        self.last_event: dict[str, Any] | None = None
+
+        self._running = False
+        self._tasks: list[asyncio.Task[Any]] = []
+        self._disconnect_event = asyncio.Event()
+
+    async def start(self) -> None:
+        """Start background BLE reconnect and stdin barcode listener tasks."""
+        self._running = True
+        _LOGGER.info(
+            "Bridge started (DRY_RUN=%s, SPARKY_URL=%s)",
+            self.config.dry_run,
+            self.config.sparky_url,
+        )
+        if self._auto_connect:
+            self._tasks.append(asyncio.create_task(self._scale_connection_loop()))
+        if self.config.enable_stdin and sys.stdin is not None and not sys.stdin.closed:
+            self._tasks.append(asyncio.create_task(self._stdin_loop()))
+
+    async def stop(self) -> None:
+        """Stop background tasks and close BLE/HTTP clients cleanly."""
+        self._running = False
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        if self.scale is not None:
+            try:
+                await self.scale.disconnect()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Error disconnecting scale on shutdown", exc_info=True)
+
+        await self.sparky.close()
+
+    async def handle_barcode(
+        self,
+        barcode: str,
+        meal_type: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Look up a barcode via SparkyFitness and push its macros to the scale."""
+        clean_barcode = (barcode or "").strip()
+        if not clean_barcode:
+            raise ValueError("Barcode cannot be empty")
+
+        resolved_meal = meal_type or (
+            infer_meal_type()
+            if self.config.default_meal_type.lower() == "auto"
+            else self.config.default_meal_type
+        )
+
+        food = await self.sparky.lookup_barcode(clean_barcode)
+        if food is None:
+            result = {"status": "not_found", "barcode": clean_barcode}
+            self.last_event = result
+            _LOGGER.warning("Barcode %s not found in SparkyFitness", clean_barcode)
+            return result
+
+        self.active_food = food
+        self.active_meal_type = resolved_meal
+        self.active_notes = notes
+
+        pushed = False
+        if self.scale is not None and self.scale.connected:
+            await self._push_food_to_scale(food)
+            pushed = True
+            _LOGGER.info(
+                "Pushed %r (%s) to scale for %s",
+                food.name,
+                food.source,
+                resolved_meal,
+            )
+        else:
+            _LOGGER.info(
+                "Queued %r (%s) for %s; will push when scale connects",
+                food.name,
+                food.source,
+                resolved_meal,
+            )
+
+        result = {
+            "status": "ok",
+            "pushed_to_scale": pushed,
+            "meal_type": resolved_meal,
+            "food": food.summary(),
+        }
+        self.last_event = result
+        return result
+
+    async def handle_tick_confirm(self, final_weight_g: float) -> dict[str, Any]:
+        """Handle physical tick confirmation from the scale with guardrails."""
+        food = self.active_food
+        meal_type = self.active_meal_type or infer_meal_type()
+
+        if food is None:
+            result = {
+                "status": "ignored",
+                "reason": "no_active_food",
+                "weight_g": final_weight_g,
+            }
+            self.last_event = result
+            _LOGGER.info("Ignoring tick at %.1fg: no active food selected", final_weight_g)
+            return result
+
+        if final_weight_g < self.config.min_weight_g:
+            result = {
+                "status": "rejected",
+                "reason": "weight_too_low",
+                "weight_g": final_weight_g,
+                "min_weight_g": self.config.min_weight_g,
+            }
+            self.last_event = result
+            _LOGGER.warning(
+                "Rejecting tick for %r: weight %.1fg below minimum %.1fg",
+                food.name,
+                final_weight_g,
+                self.config.min_weight_g,
+            )
+            return result
+
+        last_updated = getattr(self.scale, "last_updated", None) if self.scale else None
+        if isinstance(last_updated, dt.datetime):
+            now = dt.datetime.now(dt.timezone.utc)
+            if last_updated.tzinfo is None:
+                last_updated = last_updated.replace(tzinfo=dt.timezone.utc)
+            age_seconds = (now - last_updated).total_seconds()
+            if age_seconds > self.config.stale_reading_seconds:
+                result = {
+                    "status": "rejected",
+                    "reason": "stale_reading",
+                    "weight_g": final_weight_g,
+                    "age_seconds": round(age_seconds, 2),
+                }
+                self.last_event = result
+                _LOGGER.warning(
+                    "Rejecting tick for %r: stale reading (%.1fs old)",
+                    food.name,
+                    age_seconds,
+                )
+                return result
+
+        resolved_note = (
+            self.active_notes
+            if self.active_notes is not None
+            else (self.config.entry_note or None)
+        )
+
+        if self.config.dry_run:
+            payload = self.sparky.build_entry_payload(
+                food,
+                final_weight_g,
+                meal_type,
+                notes=resolved_note,
+            )
+            self.active_food = None
+            self.active_meal_type = None
+            self.active_notes = None
+            result = {
+                "status": "dry_run",
+                "weight_g": final_weight_g,
+                "meal_type": meal_type,
+                "food": food.name,
+                "would_post": payload,
+            }
+            self.last_event = result
+            _LOGGER.info(
+                "[DRY RUN] Would log %.1fg of %r to %s: %s",
+                final_weight_g,
+                food.name,
+                meal_type,
+                payload,
+            )
+            return result
+
+        try:
+            entry = await self.sparky.log_entry(
+                food,
+                final_weight_g,
+                meal_type,
+                notes=resolved_note,
+            )
+        except Exception as err:  # noqa: BLE001
+            result = {
+                "status": "error",
+                "reason": str(err),
+                "weight_g": final_weight_g,
+                "food": food.name,
+            }
+            self.last_event = result
+            _LOGGER.error("Failed to log %r (%.1fg): %s", food.name, final_weight_g, err)
+            return result
+
+        self.active_food = None
+        self.active_meal_type = None
+        self.active_notes = None
+        result = {
+            "status": "logged",
+            "weight_g": final_weight_g,
+            "meal_type": meal_type,
+            "food": food.name,
+            "entry": entry,
+        }
+        self.last_event = result
+        _LOGGER.info("Logged %.1fg of %r to %s", final_weight_g, food.name, meal_type)
+        return result
+
+    async def clear_active_food(self) -> None:
+        """Clear the queued/active food and reset the scale display mode."""
+        self.active_food = None
+        self.active_meal_type = None
+        self.active_notes = None
+        if self.scale is not None and self.scale.connected:
+            await self.scale.clear_nutrition_profile()
+
+    def get_status(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of service and scale state."""
+        scale = self.scale
+        last_updated = getattr(scale, "last_updated", None) if scale else None
+        scale_info = {
+            "connected": bool(scale and scale.connected),
+            "latest_weight_g": getattr(scale, "latest_weight_g", None) if scale else None,
+            "is_stable": bool(getattr(scale, "is_stable", False)) if scale else False,
+            "latest_unit": getattr(scale, "latest_unit", None) if scale else None,
+            "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
+            "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
+        }
+        return {
+            "dry_run": self.config.dry_run,
+            "scale": scale_info,
+            "active_food": self.active_food.summary() if self.active_food else None,
+            "active_meal_type": self.active_meal_type,
+            "last_event": self.last_event,
+        }
+
+    # ------------------------------------------------------------------
+    # Background Loops
+    # ------------------------------------------------------------------
+    async def _push_food_to_scale(self, food: SparkyFood) -> None:
+        macros = food.to_per_100g()
+        await self.scale.send_nutrition_profile(name=food.name, **macros)
+
+    def _on_scale_disconnect(self) -> None:
+        _LOGGER.info("Cosori scale disconnected; waiting to reconnect")
+        self._disconnect_event.set()
+
+    async def _scale_connection_loop(self) -> None:
+        while self._running:
+            try:
+                if self.scale is None:
+                    target: Any = self.config.cosori_address
+                    if target is None:
+                        _LOGGER.debug("Scanning for Cosori scale...")
+                        target = await CosoriScaleClient.discover(timeout=8.0)
+                        if target is None:
+                            await asyncio.sleep(self.config.reconnect_delay_seconds)
+                            continue
+                    self.scale = CosoriScaleClient(
+                        target,
+                        mac_address=self.config.cosori_mac,
+                        on_tick_confirm=self.handle_tick_confirm,
+                        on_disconnect=self._on_scale_disconnect,
+                    )
+
+                if not self.scale.connected:
+                    self._disconnect_event.clear()
+                    await self.scale.connect(timeout=12.0)
+                    _LOGGER.info("Connected to Cosori scale")
+                    if self.active_food is not None:
+                        await self._push_food_to_scale(self.active_food)
+
+                await self._disconnect_event.wait()
+            except asyncio.CancelledError:
+                break
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "Scale loop error (%s); retrying in %.1fs",
+                    err,
+                    self.config.reconnect_delay_seconds,
+                )
+                self.scale = None
+                await asyncio.sleep(self.config.reconnect_delay_seconds)
+
+    async def _stdin_loop(self) -> None:
+        _LOGGER.info("stdin barcode listener active (type/scan a barcode + Enter)")
+        while self._running:
+            try:
+                line = await asyncio.to_thread(sys.stdin.readline)
+            except asyncio.CancelledError:
+                break
+            except Exception:  # noqa: BLE001
+                break
+
+            if line == "":
+                # EOF (e.g. running detached without a TTY)
+                break
+
+            barcode = line.strip()
+            if not barcode:
+                continue
+
+            try:
+                result = await self.handle_barcode(barcode)
+                _LOGGER.info("stdin scan %s -> %s", barcode, result.get("status"))
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("stdin scan %s failed: %s", barcode, err)
+
+
+class ScanRequest(BaseModel):
+    barcode: str = Field(..., description="Barcode (EAN/UPC/store label) to look up.")
+    meal_type: str | None = Field(
+        default=None,
+        description="Optional meal type name (e.g. 'Lunch') or UUID.",
+    )
+    notes: str | None = Field(
+        default=None,
+        description="Optional markdown note attached to the logged SparkyFitness entry.",
+    )
+
+
+def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
+    """Create the FastAPI app wired to the given (or env-configured) orchestrator."""
+    owns_lifecycle = orchestrator is None
+
+    if orchestrator is None:
+        config = BridgeConfig.from_env()
+        sparky = SparkyClient(
+            base_url=config.sparky_url,
+            token=config.sparky_token,
+            verify_ssl=config.sparky_verify_ssl,
+            barcode_provider_id=config.sparky_barcode_provider_id,
+        )
+        orchestrator = BridgeOrchestrator(sparky, config)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if owns_lifecycle:
+            await orchestrator.start()
+        try:
+            yield
+        finally:
+            if owns_lifecycle:
+                await orchestrator.stop()
+
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.1.0", lifespan=lifespan)
+    app.state.orchestrator = orchestrator
+
+    @app.get("/status")
+    async def get_status() -> dict[str, Any]:
+        return orchestrator.get_status()
+
+    @app.post("/scan")
+    async def scan_barcode(body: ScanRequest) -> dict[str, Any]:
+        try:
+            result = await orchestrator.handle_barcode(
+                body.barcode,
+                meal_type=body.meal_type,
+                notes=body.notes,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        except SparkyError as err:
+            raise HTTPException(status_code=502, detail=str(err)) from err
+
+        if result.get("status") == "not_found":
+            raise HTTPException(status_code=404, detail=result)
+        return result
+
+    @app.post("/clear")
+    async def clear_food() -> dict[str, str]:
+        await orchestrator.clear_active_food()
+        return {"status": "cleared"}
+
+    return app
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    cfg = BridgeConfig.from_env()
+    uvicorn.run(create_app(), host=cfg.host, port=cfg.port)
