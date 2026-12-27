@@ -488,14 +488,32 @@ class BridgeOrchestrator:
         macros = food.to_per_100g()
         await self.scale.send_nutrition_profile(name=food.name, **macros)
 
-    def _on_scale_disconnect(self) -> None:
+    def _make_disconnect_handler(self, scale: Any) -> Any:
+        def _handler() -> None:
+            self._on_scale_disconnect(scale)
+
+        return _handler
+
+    def _on_scale_disconnect(self, scale: Any | None = None) -> None:
+        if scale is not None and scale is not self.scale:
+            _LOGGER.debug("Ignoring disconnect callback from replaced scale client")
+            return
         _LOGGER.info("Cosori scale disconnected; waiting to reconnect")
         if self.mqtt is not None:
             self.mqtt.publish_scale_connected(False)
         self._disconnect_event.set()
 
+    async def _safe_disconnect_scale(self, scale: Any | None) -> None:
+        if scale is None:
+            return
+        try:
+            await scale.disconnect()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Error disconnecting scale client", exc_info=True)
+
     async def _scale_connection_loop(self) -> None:
         while self._running:
+            new_scale: Any | None = None
             try:
                 if self.scale is None or not self.scale.connected:
                     _LOGGER.debug("Waiting for Cosori scale advertisement...")
@@ -505,27 +523,35 @@ class BridgeOrchestrator:
                     )
                     if device is None:
                         continue
-                    self.scale = CosoriScaleClient(
+                    new_scale = CosoriScaleClient(
                         device,
                         mac_address=self.config.cosori_mac,
                         on_weight=self._handle_weight,
                         on_tick_confirm=self.handle_tick_confirm,
-                        on_disconnect=self._on_scale_disconnect,
                     )
+                    new_scale._on_disconnect = self._make_disconnect_handler(new_scale)
+                    self.scale = new_scale
                     self._disconnect_event.clear()
-                    await self.scale.connect(timeout=10.0)
+                    await new_scale.connect(timeout=10.0)
+                    if not new_scale.connected:
+                        raise ConnectionError("Scale disconnected during initialization")
                     _LOGGER.info("Connected to Cosori scale")
                     if self.mqtt is not None:
                         self.mqtt.publish_scale_connected(True)
-                        if self.scale.battery_percent is not None:
-                            self.mqtt.publish_battery(self.scale.battery_percent)
+                        if new_scale.battery_percent is not None:
+                            self.mqtt.publish_battery(new_scale.battery_percent)
                     if self.active_food is not None:
                         await self._push_food_to_scale(self.active_food)
 
-                await self._disconnect_event.wait()
-                # Clear scale so we wait passively for its wake advertisement
-                # instead of hammering connect() while it is asleep.
+                while self._running and self.scale is not None and self.scale.connected:
+                    await self._disconnect_event.wait()
+                    self._disconnect_event.clear()
+                # Disconnect and clear scale so we wait passively for its wake
+                # advertisement instead of orphaning a BlueZ connection or
+                # hammering connect() while the scale is asleep.
+                old_scale = self.scale
                 self.scale = None
+                await self._safe_disconnect_scale(old_scale)
             except asyncio.CancelledError:
                 break
             except Exception as err:  # noqa: BLE001
@@ -535,7 +561,9 @@ class BridgeOrchestrator:
                     detail,
                     self.config.reconnect_delay_seconds,
                 )
+                old_scale = self.scale or new_scale
                 self.scale = None
+                await self._safe_disconnect_scale(old_scale)
                 await asyncio.sleep(self.config.reconnect_delay_seconds)
 
     async def _handle_scanner_barcode(self, barcode: str) -> None:
@@ -625,7 +653,7 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.1", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.2", lifespan=lifespan)
     app.state.orchestrator = orchestrator
 
     @app.get("/", response_class=HTMLResponse)
@@ -700,15 +728,26 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
     return app
 
 
+class _QuietStatusAccessFilter(logging.Filter):
+    """Suppress noisy `GET /status` 200 polling entries from Uvicorn access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not ('"GET /status ' in msg and '" 200' in msg)
+
+
 def main() -> None:
     """Configure logging and run the FastAPI bridge via Uvicorn."""
     import uvicorn
 
     cfg = BridgeConfig.from_env()
+    level_name = os.environ.get("LOG_LEVEL", "INFO").upper()
     logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        level=level_name,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if level_name != "DEBUG":
+        logging.getLogger("uvicorn.access").addFilter(_QuietStatusAccessFilter())
     uvicorn.run(create_app(), host=cfg.host, port=cfg.port)
 
 

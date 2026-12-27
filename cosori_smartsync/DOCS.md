@@ -13,6 +13,19 @@ Two-way BLE bridge between your **Cosori Smart Nutrition Scale** (`CNS-R002S-S` 
 3. Turn on your Cosori scale — it will connect automatically via Home Assistant's Bluetooth adapter (`host_dbus`).
 4. Open **Cosori Scale** from the Home Assistant sidebar (Ingress) to search foods, pick recent/top items, or enter barcodes.
 
+## Bluetooth / Scale Discovery (No MAC Needed)
+
+Leave **`cosori_address`** and **`cosori_mac`** blank on Home Assistant:
+
+- **Auto-discovery:** When `cosori_address` is blank, the app automatically connects to the first Cosori Nutrition Scale that wakes up. You only need to set `cosori_address` if you own multiple Cosori scales and want to pin a specific one.
+- **No MAC override needed on Linux / HAOS:** `cosori_mac` is only needed on macOS (where CoreBluetooth hides real MAC addresses behind random UUIDs). On Home Assistant, BlueZ provides the real 6-byte Bluetooth MAC address automatically with zero traffic sniffing.
+
+If you ever want to see your scale's MAC address (for pinning one of multiple scales or testing on macOS):
+
+1. Turn on the scale with this app running and check the **Log** tab for:
+   `VSV3 handshake complete for XX:XX:XX:XX:XX:XX`
+2. Or check **Settings → Devices & Services → Bluetooth → Advertisement Monitor** in Home Assistant (or **nRF Connect** on Android).
+
 ## MQTT Auto-Discovery
 
 If the official **Mosquitto broker** add-on is installed and `mqtt_enabled` is `true` with `mqtt_host` left blank, Cosori SmartSync automatically pulls MQTT credentials from Home Assistant Supervisor and publishes:

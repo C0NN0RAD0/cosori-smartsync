@@ -1155,7 +1155,10 @@ class CosoriScaleClient:
                 future.cancel()
         self._pending.clear()
 
-    def _handle_disconnect(self, _client: BleakClient) -> None:
+    def _handle_disconnect(self, client: BleakClient) -> None:
+        if client is not self._client:
+            _LOGGER.debug("Ignoring stale/pre-connect BLE disconnect callback")
+            return
         self._stop_nutrition_task()
         self._client = None
         self._write_char = None

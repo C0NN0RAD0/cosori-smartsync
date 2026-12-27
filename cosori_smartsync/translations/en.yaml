@@ -1,0 +1,73 @@
+configuration:
+  sparky_url:
+    name: SparkyFitness URL
+    description: Base URL of your SparkyFitness instance (e.g. https://sparky.example.com).
+  sparky_token:
+    name: SparkyFitness API Key
+    description: API key generated in SparkyFitness (Settings -> API Keys).
+  sparky_verify_ssl:
+    name: Verify SSL Certificate
+    description: Disable only if your SparkyFitness instance uses a self-signed LAN certificate.
+  dry_run:
+    name: Dry Run Mode
+    description: When enabled, tick confirmations are logged without writing entries to SparkyFitness.
+  default_meal_type:
+    name: Default Meal Type
+    description: Automatically choose a meal by time of day or pin a fixed meal type.
+  entry_note:
+    name: Entry Note
+    description: Optional note attached to logged SparkyFitness entries (leave empty to omit).
+  mqtt_enabled:
+    name: Enable MQTT Auto-Discovery
+    description: Automatically discovers the Mosquitto broker add-on via Supervisor when MQTT Host is blank.
+  sparky_barcode_provider_id:
+    name: Barcode Provider ID
+    description: Optional UUID of a specific barcode provider configured in SparkyFitness.
+  cosori_address:
+    name: Cosori Scale BLE Address (Optional)
+    description: Leave blank to auto-discover. Only needed if you have multiple Cosori scales and want to pin one by MAC address.
+  cosori_mac:
+    name: Cosori Scale MAC Override (Optional)
+    description: Leave blank on Home Assistant / Linux — BlueZ provides the real Bluetooth MAC automatically. Only required on macOS.
+  scanner_device:
+    name: HID Barcode Scanner Device
+    description: Leave blank to disable. Set to "auto" to auto-discover a USB / 2.4GHz barcode scanner, or enter a /dev/input/by-id/... path.
+  scanner_grab:
+    name: Exclusively Grab Scanner
+    description: Prevents scanned barcode keystrokes from leaking into the host console.
+  mqtt_host:
+    name: Custom MQTT Host
+    description: Leave blank to auto-discover Home Assistant's Mosquitto add-on. Set only if using an external broker.
+  mqtt_port:
+    name: Custom MQTT Port
+    description: Broker port when using a custom MQTT host (default 1883).
+  mqtt_username:
+    name: Custom MQTT Username
+    description: Broker username when using a custom MQTT host.
+  mqtt_password:
+    name: Custom MQTT Password
+    description: Broker password when using a custom MQTT host.
+  mqtt_prefix:
+    name: MQTT Topic Prefix
+    description: Base MQTT topic prefix (default cosori_smartsync).
+  mqtt_discovery_prefix:
+    name: HA Discovery Prefix
+    description: Home Assistant MQTT auto-discovery prefix (default homeassistant).
+  mqtt_weight_throttle_seconds:
+    name: Weight Update Throttle (s)
+    description: Minimum interval in seconds between unsettled live weight MQTT updates (default 0.5).
+  min_weight_g:
+    name: Minimum Weight (g)
+    description: Reject tick confirmations below this gram weight (default 1.0).
+  stale_reading_seconds:
+    name: Stale Reading Timeout (s)
+    description: Reject tick confirmations if the latest weight reading is older than this many seconds (default 10.0).
+  tick_debounce_seconds:
+    name: Tick Debounce (s)
+    description: Ignore duplicate tick presses inside this window (default 2.0).
+  reconnect_delay_seconds:
+    name: BLE Reconnect Delay (s)
+    description: Delay before retrying after a Bluetooth connection error (default 3.0).
+  log_level:
+    name: Log Level
+    description: Logging verbosity (DEBUG enables verbose GET /status polling and BLE diagnostics).

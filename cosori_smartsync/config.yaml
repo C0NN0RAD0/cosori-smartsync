@@ -1,6 +1,6 @@
 name: "Cosori SmartSync"
 description: "Two-way BLE bridge between the Cosori Smart Nutrition Scale and SparkyFitness"
-version: "0.2.1"
+version: "0.2.2"
 slug: "cosori_smartsync"
 url: "https://github.com/C0NN0RAD0/cosori-smartsync"
 arch:
@@ -27,49 +27,32 @@ options:
   sparky_url: ""
   sparky_token: ""
   sparky_verify_ssl: true
-  sparky_barcode_provider_id: ""
-  cosori_address: ""
-  cosori_mac: ""
   dry_run: true
   default_meal_type: "auto"
   entry_note: "Logged via Cosori Smart Scale"
-  min_weight_g: 1.0
-  stale_reading_seconds: 10.0
-  tick_debounce_seconds: 2.0
-  reconnect_delay_seconds: 3.0
-  scanner_device: ""
-  scanner_grab: true
   mqtt_enabled: true
-  mqtt_host: ""
-  mqtt_port: 1883
-  mqtt_username: ""
-  mqtt_password: ""
-  mqtt_prefix: "cosori_smartsync"
-  mqtt_discovery_prefix: "homeassistant"
-  mqtt_weight_throttle_seconds: 0.5
-  log_level: "INFO"
 schema:
   sparky_url: url
   sparky_token: password
   sparky_verify_ssl: bool
-  sparky_barcode_provider_id: str?
-  cosori_address: str?
-  cosori_mac: str?
   dry_run: bool
   default_meal_type: list(auto|Breakfast|Lunch|Dinner|Snacks)
   entry_note: str?
-  min_weight_g: float(0.1,100.0)
-  stale_reading_seconds: float(1.0,120.0)
-  tick_debounce_seconds: float(0.0,30.0)
-  reconnect_delay_seconds: float(1.0,60.0)
-  scanner_device: str?
-  scanner_grab: bool
   mqtt_enabled: bool
+  sparky_barcode_provider_id: str?
+  cosori_address: str?
+  cosori_mac: str?
+  scanner_device: str?
+  scanner_grab: bool?
   mqtt_host: str?
   mqtt_port: port?
   mqtt_username: str?
   mqtt_password: password?
-  mqtt_prefix: str
-  mqtt_discovery_prefix: str
-  mqtt_weight_throttle_seconds: float(0.1,10.0)
-  log_level: list(DEBUG|INFO|WARNING|ERROR)
+  mqtt_prefix: str?
+  mqtt_discovery_prefix: str?
+  mqtt_weight_throttle_seconds: float(0.1,10.0)?
+  min_weight_g: float(0.1,100.0)?
+  stale_reading_seconds: float(1.0,120.0)?
+  tick_debounce_seconds: float(0.0,30.0)?
+  reconnect_delay_seconds: float(1.0,60.0)?
+  log_level: list(DEBUG|INFO|WARNING|ERROR)?
