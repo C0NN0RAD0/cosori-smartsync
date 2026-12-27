@@ -675,7 +675,7 @@ class CosoriScaleClient:
         on_weight: Callable[[Measurement], Any] | None = None,
         on_preset_select: Callable[[ScalePreset], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-        keepalive_interval: float = 0.15,
+        keepalive_interval: float = 0.25,
         min_push_interval: float = 0.08,
     ) -> None:
         self._device_or_address = device_or_address
@@ -1347,6 +1347,8 @@ class CosoriScaleClient:
             unit = WEIGHT_UNIT_CODES.get(unit_key) or WEIGHT_UNIT_CODES.get(code)
             if unit is not None:
                 self.latest_unit = unit
+        elif decoded.command == CMD_WAKE_EVENT:
+            _LOGGER.debug("Scale wake/load event 0xA178: %s", payload.hex())
         else:
             _LOGGER.info(
                 "Unhandled inbound VSV3 frame cmd=0x%04X flags=0x%02X payload=%s",
@@ -1371,11 +1373,13 @@ class CosoriScaleClient:
     ) -> None:
         scaled = profile.scaled_for_weight(weight_g)
         payload = encode_food_context(profile.name, scaled)
-        await self.send_frame(
+        await self.request(
             CMD_SET_FOOD_CONTEXT,
             payload,
             key_type=1,
             flags=FLAGS_PUSH,
+            response_optional=True,
+            timeout=0.8,
             max_chunk_size=20,
             inter_chunk_delay=0.005,
         )

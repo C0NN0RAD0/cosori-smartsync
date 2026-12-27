@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.10
+- Switched `0x4444` live nutrition streaming to ACK-paced requests (`flags=0x03`, `response_optional=True`, `timeout=0.8s`, 20-byte chunks) so at most one frame is in flight at a time — eliminating BlueZ HCI TX bufferbloat stalls and `0g → food → 0g` display flicker on weak BLE links (e.g. `-78 dBm` RSSI).
+- Raised default `keepalive_interval` from `0.15s` to `0.25s` (still floored at `0.08s` on weight changes).
+- Handled `0xA178` (`CMD_WAKE_EVENT`) at `DEBUG` level to keep normal logs quiet.
+
 ## 0.2.9
 - Fixed `0x4443` preset loading by using 20-byte GATT chunking on all post-handshake commands (`0x4443`, `0x444C`, `0xA081`), logging query errors at `WARNING`, and caching presets in memory so they remain visible in the WebUI while the scale sleeps.
 - Added `Cache-Control: no-store` on `GET /` so browsers and Home Assistant Ingress always load the latest `ui.html` after updates.
