@@ -134,9 +134,12 @@ Home Assistant automatically discovers a **Cosori Smart Nutrition Scale** device
 - `sensor` — **Battery** (`%`)
 - `sensor` — **Active Food** (food name, attributes: `meal_type`, `brand`, `source`, `per_100g`)
 - `sensor` — **Last Logged** (e.g. `28.0g Oat Drink`, attributes: `status`, `food`, `weight_g`, `meal_type`, `timestamp`)
+- `text` — **Scan Barcode** (submit a barcode straight from HA dashboards or `text.set_value`)
+- `button` — **Clear Food** (one-tap clear on the device page / dashboard)
 
 ### MQTT Command Topics
-- `cosori_smartsync/command/scan` — plain barcode text (`7394376616037`) or JSON (`{"barcode": "...", "meal_type": "Lunch", "notes": "..."}`)
+- `cosori_smartsync/command/scan` — plain barcode text (`7394376616037`, surrounding quotes stripped automatically) or JSON (`{"barcode": "...", "meal_type": "Lunch", "notes": "..."}`)
+- `cosori_smartsync/command/select` — SparkyFitness `food_id` or JSON (`{"food_id": "...", "meal_type": "Dinner", "notes": "..."}`)
 - `cosori_smartsync/command/clear` — clears active food on the scale
 
 ### Example HA Announcement Automation

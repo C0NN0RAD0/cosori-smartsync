@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 
 from auth import LOGIN_HTML, AuthConfig, AuthManager
 from mqtt_bridge import MqttBridge, MqttConfig
-from scale_client import CosoriScaleClient, Measurement
+from scale_client import CosoriScaleClient, CosoriScaleError, Measurement
 from scanner import EvdevScanner, ScannerConfig
 from sparky_client import SparkyClient, SparkyError, SparkyFood
 
@@ -128,6 +128,7 @@ class BridgeOrchestrator:
         if self.mqtt is not None:
             self.mqtt.set_handlers(
                 on_scan=self.handle_barcode,
+                on_select=self.select_food,
                 on_clear=self.clear_active_food,
             )
         if self.scanner is not None:
@@ -203,14 +204,21 @@ class BridgeOrchestrator:
 
         pushed = False
         if self.scale is not None and self.scale.connected:
-            await self._push_food_to_scale(food)
-            pushed = True
-            _LOGGER.info(
-                "Pushed %r (%s) to scale for %s",
-                food.name,
-                food.source,
-                resolved_meal,
-            )
+            try:
+                await self._push_food_to_scale(food)
+                pushed = True
+                _LOGGER.info(
+                    "Pushed %r (%s) to scale for %s",
+                    food.name,
+                    food.source,
+                    resolved_meal,
+                )
+            except CosoriScaleError as err:
+                _LOGGER.warning(
+                    "Could not push %r to scale (%s); queued for when scale is ready",
+                    food.name,
+                    err,
+                )
         else:
             _LOGGER.info(
                 "Queued %r (%s) for %s; will push when scale connects",
@@ -235,7 +243,7 @@ class BridgeOrchestrator:
         notes: str | None = None,
     ) -> dict[str, Any]:
         """Look up a barcode via SparkyFitness and push its macros to the scale."""
-        clean_barcode = (barcode or "").strip()
+        clean_barcode = (barcode or "").strip().strip('"').strip("'").strip()
         if not clean_barcode:
             raise ValueError("Barcode cannot be empty")
 
@@ -666,7 +674,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.5", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.6", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 

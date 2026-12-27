@@ -35,6 +35,13 @@ If the official **Mosquitto broker** add-on is installed and `mqtt_enabled` is `
 - `sensor` — Battery (`%`)
 - `sensor` — Active Food
 - `sensor` — Last Logged
+- `text` — Scan Barcode (type or call `text.set_value` to push a barcode to the scale)
+- `button` — Clear Food (clears the active food on the scale)
+
+MQTT command topics (surrounding quotes are stripped automatically):
+- `cosori_smartsync/command/scan` — plain barcode (`7394376616037`) or JSON (`{"barcode": "...", "meal_type": "Lunch", "notes": "..."}`)
+- `cosori_smartsync/command/select` — SparkyFitness `food_id` or JSON (`{"food_id": "...", "meal_type": "Dinner", "notes": "..."}`)
+- `cosori_smartsync/command/clear` — clears active food on the scale
 
 To use a different broker, fill in `mqtt_host`, `mqtt_port`, `mqtt_username`, and `mqtt_password`.
 

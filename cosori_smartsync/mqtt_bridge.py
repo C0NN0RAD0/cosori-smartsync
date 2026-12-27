@@ -149,6 +149,31 @@ def build_discovery_messages(
                 **availability,
             },
         ),
+        (
+            f"{discovery_prefix}/text/{prefix}/scan_barcode/config",
+            {
+                "name": "Scan Barcode",
+                "unique_id": f"{prefix}_scan_barcode",
+                "command_topic": f"{prefix}/command/scan",
+                "state_topic": f"{prefix}/command/scan_state",
+                "icon": "mdi:barcode-scan",
+                "mode": "text",
+                "device": device,
+                **availability,
+            },
+        ),
+        (
+            f"{discovery_prefix}/button/{prefix}/clear_food/config",
+            {
+                "name": "Clear Food",
+                "unique_id": f"{prefix}_clear_food",
+                "command_topic": f"{prefix}/command/clear",
+                "payload_press": "CLEAR",
+                "icon": "mdi:close-circle-outline",
+                "device": device,
+                **availability,
+            },
+        ),
     ]
 
 
@@ -160,10 +185,12 @@ class MqttBridge:
         config: MqttConfig,
         *,
         on_scan: Callable[..., Awaitable[Any]] | None = None,
+        on_select: Callable[..., Awaitable[Any]] | None = None,
         on_clear: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         self.config = config
         self._on_scan = on_scan
+        self._on_select = on_select
         self._on_clear = on_clear
 
         self._connected = False
@@ -185,10 +212,13 @@ class MqttBridge:
         self,
         *,
         on_scan: Callable[..., Awaitable[Any]] | None = None,
+        on_select: Callable[..., Awaitable[Any]] | None = None,
         on_clear: Callable[[], Awaitable[Any]] | None = None,
     ) -> None:
         if on_scan is not None:
             self._on_scan = on_scan
+        if on_select is not None:
+            self._on_select = on_select
         if on_clear is not None:
             self._on_clear = on_clear
 
@@ -320,6 +350,21 @@ class MqttBridge:
     # ------------------------------------------------------------------
     # Inbound Commands
     # ------------------------------------------------------------------
+    @staticmethod
+    def _unquote_scalar(raw: str) -> str:
+        clean = (raw or "").strip()
+        if len(clean) >= 2 and clean[0] == '"' and clean[-1] == '"':
+            try:
+                parsed = json.loads(clean)
+                if isinstance(parsed, str):
+                    return parsed.strip()
+            except json.JSONDecodeError:
+                pass
+            return clean[1:-1].strip()
+        if len(clean) >= 2 and clean[0] == "'" and clean[-1] == "'":
+            return clean[1:-1].strip()
+        return clean
+
     async def handle_incoming_message(self, topic: str, payload: str) -> None:
         base = f"{self.config.prefix}/command"
         clean = (payload or "").strip()
@@ -334,7 +379,7 @@ class MqttBridge:
                 return
             if clean.startswith("{"):
                 data = json.loads(clean)
-                barcode = str(data.get("barcode") or "").strip()
+                barcode = self._unquote_scalar(str(data.get("barcode") or ""))
                 if not barcode:
                     return
                 await self._on_scan(
@@ -343,7 +388,31 @@ class MqttBridge:
                     notes=data.get("notes"),
                 )
             else:
-                await self._on_scan(clean)
+                barcode = self._unquote_scalar(clean)
+                if not barcode:
+                    return
+                await self._on_scan(barcode)
+            self._enqueue(f"{base}/scan_state", barcode, retain=False)
+            return
+
+        if topic == f"{base}/select":
+            if not clean or self._on_select is None:
+                return
+            if clean.startswith("{"):
+                data = json.loads(clean)
+                food_id = self._unquote_scalar(str(data.get("food_id") or ""))
+                if not food_id:
+                    return
+                await self._on_select(
+                    food_id,
+                    meal_type=data.get("meal_type"),
+                    notes=data.get("notes"),
+                )
+            else:
+                food_id = self._unquote_scalar(clean)
+                if not food_id:
+                    return
+                await self._on_select(food_id)
 
     # ------------------------------------------------------------------
     # Broker Connection Loop

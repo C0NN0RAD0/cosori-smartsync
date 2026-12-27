@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.6
+- Fixed `VSV3 K1 key is not established` race: `CosoriScaleClient.connected` now stays `False` until the VSV3 handshake completes, and `_activate_food` gracefully queues foods if a push fails mid-disconnect.
+- Fixed quoted MQTT barcode payloads (e.g. `"7394376616037"` from Home Assistant's MQTT Publish UI) causing SparkyFitness HTTP 400 errors.
+- Added native Home Assistant MQTT Auto-Discovery controls: **Scan Barcode** (`text` entity) and **Clear Food** (`button` entity), plus the `command/select` topic for loading non-barcode foods by `food_id`.
+
 ## 0.2.5
 - Added `AUTH_BYPASS_HOSTS_ONLY` (`auth_bypass_hosts_only` in Home Assistant) to restrict access strictly to Home Assistant Ingress and configured `AUTH_BYPASS_HOSTS` IPs/CIDRs/hostnames — returning `403 Forbidden` with nothing rendered to anyone else, no password required.
 

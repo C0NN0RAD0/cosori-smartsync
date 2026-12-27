@@ -591,6 +591,7 @@ class CosoriScaleClient:
         # BLE & session state
         self._client: BleakClient | None = None
         self._write_char: Any = None
+        self._ready: bool = False
         self._sequence: int = 0
         self._rx_buffer = bytearray()
         self._pending: dict[tuple[int, int], asyncio.Future[bytes]] = {}
@@ -628,9 +629,14 @@ class CosoriScaleClient:
         )
 
     @property
-    def connected(self) -> bool:
-        """True if BLE is currently connected."""
+    def _ble_connected(self) -> bool:
+        """True if the underlying BLE GATT link is up (including during handshake)."""
         return bool(self._client and self._client.is_connected)
+
+    @property
+    def connected(self) -> bool:
+        """True if BLE is connected and VSV3 handshake (K1/IV) is complete."""
+        return bool(self._client and self._client.is_connected and self._ready)
 
     @property
     def active_profile(self) -> NutritionProfile | None:
@@ -709,10 +715,12 @@ class CosoriScaleClient:
         self._sequence = 0
         self._k1 = None
         self._session_iv = None
+        self._ready = False
 
         try:
             await client.start_notify(notify_char, self._notification_handler)
             await self._handshake()
+            self._ready = True
         except Exception:
             await self.disconnect()
             raise
@@ -750,6 +758,7 @@ class CosoriScaleClient:
         self._active_profile = None
 
         client = self._client
+        self._ready = False
         self._client = None
         self._write_char = None
         self._k1 = None
@@ -832,7 +841,7 @@ class CosoriScaleClient:
         flags: int = FLAGS_REQUEST,
     ) -> bytes:
         """Send a serialized VSV3 request and await its matching response."""
-        if not self.connected or self._write_char is None:
+        if not self._ble_connected or self._write_char is None:
             raise CosoriNotConnectedError("The scale is not connected")
 
         async with self._command_lock:
@@ -873,7 +882,7 @@ class CosoriScaleClient:
         inter_chunk_delay: float = 0.0,
     ) -> None:
         """Send a VSV3 frame without waiting for a response."""
-        if not self.connected or self._write_char is None:
+        if not self._ble_connected or self._write_char is None:
             raise CosoriNotConnectedError("The scale is not connected")
 
         async with self._command_lock:
@@ -1208,6 +1217,7 @@ class CosoriScaleClient:
             _LOGGER.debug("Ignoring stale/pre-connect BLE disconnect callback")
             return
         self._stop_nutrition_task()
+        self._ready = False
         self._client = None
         self._write_char = None
         self._k1 = None

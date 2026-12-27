@@ -1,6 +1,6 @@
 name: "Cosori SmartSync"
 description: "Two-way BLE bridge between the Cosori Smart Nutrition Scale and SparkyFitness"
-version: "0.2.5"
+version: "0.2.6"
 slug: "cosori_smartsync"
 url: "https://github.com/C0NN0RAD0/cosori-smartsync"
 arch:
