@@ -8,7 +8,7 @@ the standalone FastAPI bridge service or a Home Assistant integration.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import datetime as dt
 import hashlib
@@ -34,6 +34,10 @@ SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
 NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
 WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 EXTRA_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
+VESYNC_MANUFACTURER_ID = 0x06D0
+
+# Maps BLE device address (lowercase — UUID on macOS, MAC on Linux) -> real MAC
+_DISCOVERED_MACS: dict[str, str] = {}
 
 # ---------------------------------------------------------------------------
 # VSV3 Framing Constants
@@ -270,6 +274,37 @@ def parse_mac_reversed(mac_address: str) -> bytes:
     except ValueError as err:
         raise ValueError(f"Invalid Bluetooth MAC address: {mac_address!r}") from err
     return raw[::-1]
+
+
+def extract_mac_from_manufacturer_data(
+    manufacturer_data: Mapping[int, bytes] | None,
+) -> str | None:
+    """Extract the scale's real 6-byte MAC from VeSync BLE manufacturer data (0x06D0).
+
+    Cosori/VeSync nutrition scales broadcast ``0x32`` followed by their 6-byte
+    MAC address in little-endian (reversed) byte order under company ID ``0x06D0``.
+    """
+    if not manufacturer_data:
+        return None
+    raw = manufacturer_data.get(VESYNC_MANUFACTURER_ID)
+    if not raw or len(raw) < 7 or raw[0] != 0x32:
+        return None
+    mac_bytes = raw[1:7][::-1]
+    if mac_bytes in (bytes(6), b"\xff" * 6):
+        return None
+    return ":".join(f"{b:02X}" for b in mac_bytes)
+
+
+def discovered_mac_for(device_or_address: str | BLEDevice) -> str | None:
+    """Return the cached real MAC discovered via BLE manufacturer data, if any."""
+    addr = (
+        device_or_address.address
+        if isinstance(device_or_address, BLEDevice)
+        else device_or_address
+    )
+    if not addr:
+        return None
+    return _DISCOVERED_MACS.get(addr.lower())
 
 
 def derive_k1(shared_secret: int, reversed_raw_mac: bytes) -> bytes:
@@ -660,6 +695,11 @@ def encode_presets_page(
     return bytes(out)
 
 
+def encode_offline_history_request(page: int = 1, since_epoch: int = 0) -> bytes:
+    """Encode plaintext payload for CMD_QUERY_OFFLINE_HISTORY (0x4446)."""
+    return bytes([page & 0xFF]) + (int(since_epoch) & 0xFFFFFFFF).to_bytes(4, "little")
+
+
 # ---------------------------------------------------------------------------
 # Async BLE Client
 # ---------------------------------------------------------------------------
@@ -734,6 +774,10 @@ class CosoriScaleClient:
         if is_mac_address(addr):
             return addr.upper()
 
+        cached = _DISCOVERED_MACS.get(addr.lower())
+        if cached is not None:
+            return cached
+
         raise ValueError(
             f"Cannot derive a 6-byte Bluetooth MAC address from {addr!r}. "
             "macOS CoreBluetooth hides real MAC addresses behind UUIDs; pass "
@@ -776,13 +820,29 @@ class CosoriScaleClient:
         addr_lower = address.lower() if address else None
 
         def _matches(dev: BLEDevice, adv: Any) -> bool:
+            extracted_mac = extract_mac_from_manufacturer_data(
+                getattr(adv, "manufacturer_data", None)
+            )
             if addr_lower is not None:
-                return (dev.address or "").lower() == addr_lower
-            uuids = [u.lower() for u in (getattr(adv, "service_uuids", None) or [])]
-            if svc_lower in uuids:
-                return True
-            name = (dev.name or getattr(adv, "local_name", None) or "").lower()
-            return bool(needle and needle in name)
+                matched = (dev.address or "").lower() == addr_lower or (
+                    extracted_mac is not None and extracted_mac.lower() == addr_lower
+                )
+            else:
+                uuids = [u.lower() for u in (getattr(adv, "service_uuids", None) or [])]
+                if svc_lower in uuids:
+                    matched = True
+                else:
+                    name = (dev.name or getattr(adv, "local_name", None) or "").lower()
+                    matched = bool(needle and needle in name)
+
+            if matched and extracted_mac is not None and dev.address:
+                _DISCOVERED_MACS[dev.address.lower()] = extracted_mac
+                _LOGGER.debug(
+                    "Auto-extracted real MAC %s for %s from BLE manufacturer data",
+                    extracted_mac,
+                    dev.address,
+                )
+            return matched
 
         return await BleakScanner.find_device_by_filter(_matches, timeout=timeout)
 
@@ -1141,6 +1201,36 @@ class CosoriScaleClient:
         self.presets = all_presets
         _LOGGER.info("Loaded %d built-in scale presets", len(all_presets))
         return all_presets
+
+    async def query_offline_history_raw(
+        self,
+        *,
+        since_epoch: int = 0,
+        max_pages: int = 20,
+    ) -> list[bytes]:
+        """Fetch raw CMD_QUERY_OFFLINE_HISTORY (0x4446) response pages."""
+        if not self.connected:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        pages: list[bytes] = []
+        page = 1
+        total_pages = 1
+        while page <= total_pages and page <= max_pages:
+            resp = await self.request(
+                CMD_QUERY_OFFLINE_HISTORY,
+                encode_offline_history_request(page, since_epoch),
+                timeout=3.0,
+                max_chunk_size=20,
+                inter_chunk_delay=0.005,
+            )
+            if not resp:
+                break
+            pages.append(resp)
+            if len(resp) >= 2:
+                cur_page, resp_total = resp[0], resp[1]
+                total_pages = max(resp_total, cur_page)
+            page += 1
+        return pages
 
     async def set_presets(
         self,

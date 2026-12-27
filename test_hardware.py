@@ -23,7 +23,7 @@ _PKG_DIR = str(Path(__file__).resolve().parent / "cosori_smartsync")
 if _PKG_DIR not in sys.path:
     sys.path.insert(0, _PKG_DIR)
 
-from scale_client import CosoriScaleClient, Measurement
+from scale_client import CosoriScaleClient, Measurement, discovered_mac_for
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,8 +37,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mac",
-        default=os.environ.get("COSORI_MAC") or None,
-        help="Scale real 6-byte Bluetooth MAC address (needed on macOS for VSV3 crypto).",
+        default=None,
+        help="Optional real 6-byte Bluetooth MAC override (auto-extracted from BLE ads when scanning).",
+    )
+    parser.add_argument(
+        "--probe-history",
+        action="store_true",
+        help="Query raw 0x4446 offline history pages from the scale and exit.",
+    )
+    parser.add_argument(
+        "--since-epoch",
+        type=int,
+        default=0,
+        help="Unix timestamp filter for --probe-history (default: 0 = all).",
     )
     parser.add_argument("--name", default="Test Food", help="Food label shown on scale.")
     parser.add_argument("--calories", type=float, default=200.0, help="kcal per 100g.")
@@ -54,14 +65,19 @@ async def run(args: argparse.Namespace) -> int:
     target: object
     if args.address:
         target = args.address
-        print(f"Connecting to {args.address} (MAC={args.mac})...")
+        resolved_mac = args.mac or os.environ.get("COSORI_MAC") or None
+        print(f"Connecting to {args.address} (MAC={resolved_mac})...")
     else:
         print("Turn on your Cosori scale now. Scanning for up to 15s...")
         device = await CosoriScaleClient.discover(timeout=15.0)
         if device is None:
             print("No Cosori scale found. Make sure it is awake and not connected to VeSync.")
             return 1
+        auto_mac = discovered_mac_for(device)
         print(f"Found: {device.name or 'Unknown'} ({device.address})")
+        if auto_mac:
+            print(f"Auto-extracted MAC from BLE advertisement: {auto_mac}")
+        resolved_mac = args.mac or auto_mac or os.environ.get("COSORI_MAC") or None
         target = device
 
     confirmed_event = asyncio.Event()
@@ -87,7 +103,7 @@ async def run(args: argparse.Namespace) -> int:
 
     client = CosoriScaleClient(
         target,  # type: ignore[arg-type]
-        mac_address=args.mac,
+        mac_address=resolved_mac,
         on_weight=on_weight,
         on_tick_confirm=on_tick,
         on_disconnect=on_disconnect,
@@ -100,6 +116,24 @@ async def run(args: argparse.Namespace) -> int:
         if client.presets:
             names = ", ".join(f"[{p.slot_id}] {p.name}" for p in client.presets)
             print(f"Scale presets ({len(client.presets)}): {names}")
+
+        if args.probe_history:
+            print(f"\nQuerying offline history (0x4446, since_epoch={args.since_epoch})...")
+            pages = await client.query_offline_history_raw(since_epoch=args.since_epoch)
+            if not pages:
+                print("No response pages returned.")
+                return 0
+            for idx, page_bytes in enumerate(pages, start=1):
+                ascii_view = "".join(chr(b) if 32 <= b <= 126 else "." for b in page_bytes)
+                print(f"\nPage {idx} ({len(page_bytes)} bytes):")
+                print(f"  HEX  : {page_bytes.hex()}")
+                print(f"  ASCII: {ascii_view}")
+            if all(len(p) == 2 and p == b"\x01\x01" for p in pages):
+                print("\nHistory is empty (0101). To capture a real record:")
+                print("  1. Stop any connected bridge/HA add-on and wake the scale.")
+                print("  2. Cycle to a preset with < / >, place a known weight on it, and press TICK.")
+                print("  3. Wait ~2s, then re-run: .venv/bin/python test_hardware.py --probe-history")
+            return 0
 
         profile = await client.send_nutrition_profile(
             calories_100g=args.calories,
