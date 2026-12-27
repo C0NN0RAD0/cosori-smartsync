@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+- Hardened BLE handshake on weak/noisy links: 20-byte chunked `0x4201` (3 retries × `2.5s`) and `0x4202` (2 retries × `3.0s`), plus a `150 ms` CCCD settle delay after `start_notify()`.
+- Tuned ACK-paced `0x4444` streaming timeout to `1.0s` and raised default `keepalive_interval` to `0.30s` to reduce RF congestion on weak links.
+- Added live **BLE Signal Strength (RSSI)** diagnostics in handshake/connect logs (with a weak-signal warning at `<= -82 dBm`), `/status`, WebUI pill (amber tint when weak), and a new Home Assistant MQTT diagnostic sensor (`signal_strength`).
+- Returned clean `204 No Content` for `/favicon.ico` and `/apple-touch-icon*.png` to stop 404 access-log noise.
+
 ## 0.3.1
 - Replaced the required `profiles` list schema in `config.yaml` with optional `profiles_json: str?` to fix Home Assistant Supervisor's `Missing option 'profiles' in root` error when upgrading existing installations (keeps hidden under *Show unused optional configuration options* too).
 

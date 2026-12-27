@@ -36,8 +36,9 @@ WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
 EXTRA_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
 VESYNC_MANUFACTURER_ID = 0x06D0
 
-# Maps BLE device address (lowercase — UUID on macOS, MAC on Linux) -> real MAC
+# Maps BLE device address (lowercase — UUID on macOS, MAC on Linux) -> real MAC / RSSI
 _DISCOVERED_MACS: dict[str, str] = {}
+_DISCOVERED_RSSIS: dict[str, int] = {}
 
 # ---------------------------------------------------------------------------
 # VSV3 Framing Constants
@@ -359,6 +360,18 @@ def discovered_mac_for(device_or_address: str | BLEDevice) -> str | None:
     if not addr:
         return None
     return _DISCOVERED_MACS.get(addr.lower())
+
+
+def discovered_rssi_for(device_or_address: str | BLEDevice) -> int | None:
+    """Return the latest cached BLE advertisement RSSI (dBm), if known."""
+    addr = (
+        device_or_address.address
+        if isinstance(device_or_address, BLEDevice)
+        else device_or_address
+    )
+    if not addr:
+        return None
+    return _DISCOVERED_RSSIS.get(addr.lower())
 
 
 def derive_k1(shared_secret: int, reversed_raw_mac: bytes) -> bytes:
@@ -894,7 +907,7 @@ class CosoriScaleClient:
         on_weight: Callable[[Measurement], Any] | None = None,
         on_preset_select: Callable[[ScalePreset], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-        keepalive_interval: float = 0.25,
+        keepalive_interval: float = 0.30,
         min_push_interval: float = 0.08,
     ) -> None:
         self._device_or_address = device_or_address
@@ -917,6 +930,7 @@ class CosoriScaleClient:
         self.last_updated: dt.datetime | None = None
         self.battery_percent: int | None = None
         self.standby_seconds: int | None = None
+        self.rssi: int | None = discovered_rssi_for(device_or_address)
         self.presets: list[ScalePreset] = []
         self.offline_history: list[OfflineHistoryRecord] = []
         self.active_preset_index: int | None = None
@@ -1016,13 +1030,18 @@ class CosoriScaleClient:
                     name = (dev.name or getattr(adv, "local_name", None) or "").lower()
                     matched = bool(needle and needle in name)
 
-            if matched and extracted_mac is not None and dev.address:
-                _DISCOVERED_MACS[dev.address.lower()] = extracted_mac
-                _LOGGER.debug(
-                    "Auto-extracted real MAC %s for %s from BLE manufacturer data",
-                    extracted_mac,
-                    dev.address,
-                )
+            if matched and dev.address:
+                addr_key = dev.address.lower()
+                if extracted_mac is not None:
+                    _DISCOVERED_MACS[addr_key] = extracted_mac
+                    _LOGGER.debug(
+                        "Auto-extracted real MAC %s for %s from BLE manufacturer data",
+                        extracted_mac,
+                        dev.address,
+                    )
+                adv_rssi = getattr(adv, "rssi", None)
+                if isinstance(adv_rssi, int):
+                    _DISCOVERED_RSSIS[addr_key] = adv_rssi
             return matched
 
         return await BleakScanner.find_device_by_filter(_matches, timeout=timeout)
@@ -1043,6 +1062,9 @@ class CosoriScaleClient:
             raise CosoriConnectionError(str(err)) from err
 
         self._client = client
+        latest_rssi = discovered_rssi_for(self._device_or_address)
+        if latest_rssi is not None:
+            self.rssi = latest_rssi
 
         backend = getattr(client, "_backend", None)
         acquire_mtu = getattr(backend, "_acquire_mtu", None)
@@ -1072,6 +1094,7 @@ class CosoriScaleClient:
 
         try:
             await client.start_notify(notify_char, self._notification_handler)
+            await asyncio.sleep(0.15)
             await self._handshake()
             self._ready = True
         except Exception:
@@ -1285,12 +1308,25 @@ class CosoriScaleClient:
             base,
             public,
         )
-        response = await self.request(
-            CMD_KEY_NEGOTIATION,
-            key_payload,
-            key_type=0,
-            timeout=8.0,
-        )
+        response = b""
+        for attempt in range(1, 4):
+            try:
+                response = await self.request(
+                    CMD_KEY_NEGOTIATION,
+                    key_payload,
+                    key_type=0,
+                    timeout=2.5,
+                    max_chunk_size=20,
+                    inter_chunk_delay=0.005,
+                )
+                break
+            except CosoriTimeoutError:
+                if attempt >= 3:
+                    raise
+                _LOGGER.debug(
+                    "0x4201 attempt %d timed out; retrying handshake frame", attempt
+                )
+                await asyncio.sleep(0.2)
         if len(response) < 4 or response[0] != 0:
             raise CosoriProtocolError(f"VSV3 0x4201 failed: {response.hex()}")
 
@@ -1311,16 +1347,34 @@ class CosoriScaleClient:
 
         self._session_iv = os.urandom(16)
         bind_payload = build_bind_payload(self._mac_reversed, self._session_iv)
-        bind_response = await self.request(
-            CMD_BIND,
-            bind_payload,
-            key_type=1,
-            timeout=8.0,
-        )
+        bind_response = b""
+        for attempt in range(1, 3):
+            try:
+                bind_response = await self.request(
+                    CMD_BIND,
+                    bind_payload,
+                    key_type=1,
+                    timeout=3.0,
+                    max_chunk_size=20,
+                    inter_chunk_delay=0.005,
+                )
+                break
+            except CosoriTimeoutError:
+                if attempt >= 2:
+                    raise
+                _LOGGER.debug("0x4202 attempt %d timed out; retrying bind frame", attempt)
+                await asyncio.sleep(0.2)
         if not bind_response or bind_response[0] != 0:
             raise CosoriProtocolError(f"VSV3 0x4202 bind failed: {bind_response.hex()}")
 
-        _LOGGER.info("VSV3 handshake complete for %s", self._mac_address)
+        if self.rssi is not None:
+            _LOGGER.info(
+                "VSV3 handshake complete for %s (RSSI: %d dBm)",
+                self._mac_address,
+                self.rssi,
+            )
+        else:
+            _LOGGER.info("VSV3 handshake complete for %s", self._mac_address)
 
     async def _post_connect_init(self) -> None:
         # 1. Query initial status (weight, unit, stable)
@@ -1726,7 +1780,7 @@ class CosoriScaleClient:
             key_type=1,
             flags=FLAGS_PUSH,
             response_optional=True,
-            timeout=0.8,
+            timeout=1.0,
             max_chunk_size=20,
             inter_chunk_delay=0.005,
         )

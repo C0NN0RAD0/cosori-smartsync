@@ -953,7 +953,11 @@
         $("logoutBtn").style.display = (s.auth?.enabled && !s.auth?.bypassed) ? "inline-flex" : "none";
         $("scaleDot").className = sc.connected ? "dot on" : "dot";
         const bat = sc.battery_percent != null ? ` • ${sc.battery_percent}%` : "";
-        $("scaleLabel").textContent = sc.connected ? `Connected${bat}` : "Waiting for scale…";
+        const rssi = typeof sc.rssi === "number" ? ` • ${sc.rssi} dBm` : "";
+        $("scalePill").className = (sc.connected && typeof sc.rssi === "number" && sc.rssi <= -82)
+          ? "pill dry"
+          : "pill";
+        $("scaleLabel").textContent = sc.connected ? `Connected${bat}${rssi}` : "Waiting for scale…";
         if (Array.isArray(sc.presets)) {
           const prev = JSON.stringify(state.quickData.scale);
           const next = JSON.stringify(sc.presets);

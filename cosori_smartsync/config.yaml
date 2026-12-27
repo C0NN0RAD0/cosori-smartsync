@@ -1,6 +1,6 @@
 name: "Cosori SmartSync"
 description: "Two-way BLE bridge between the Cosori Smart Nutrition Scale and SparkyFitness"
-version: "0.3.1"
+version: "0.3.2"
 # Uncomment once GHCR packages are marked Public for instant prebuilt HA app updates:
 # image: "ghcr.io/c0nn0rad0/{arch}-addon-cosori_smartsync"
 slug: "cosori_smartsync"

@@ -1197,6 +1197,7 @@ class BridgeOrchestrator:
             "latest_unit": getattr(scale, "latest_unit", None) if scale else None,
             "last_updated": last_updated.isoformat() if isinstance(last_updated, dt.datetime) else None,
             "battery_percent": getattr(scale, "battery_percent", None) if scale else None,
+            "rssi": getattr(scale, "rssi", None) if scale else None,
             "standby_seconds": getattr(scale, "standby_seconds", None) if scale else None,
             "presets": self.get_scale_presets(),
             "offline_history": self.get_offline_history(),
@@ -1306,11 +1307,22 @@ class BridgeOrchestrator:
                         except CosoriScaleError as err:
                             _LOGGER.warning("Could not apply standby timeout: %s", err)
                     await self._auto_sync_offline_history()
-                    _LOGGER.info("Connected to Cosori scale")
+                    scale_rssi = getattr(new_scale, "rssi", None)
+                    if isinstance(scale_rssi, int):
+                        _LOGGER.info("Connected to Cosori scale (RSSI: %d dBm)", scale_rssi)
+                        if scale_rssi <= -82:
+                            _LOGGER.warning(
+                                "Weak BLE signal (%d dBm); move Bluetooth adapter closer or use a USB 2.0 extension cable to avoid drops",
+                                scale_rssi,
+                            )
+                    else:
+                        _LOGGER.info("Connected to Cosori scale")
                     if self.mqtt is not None:
                         self.mqtt.publish_scale_connected(True)
                         if new_scale.battery_percent is not None:
                             self.mqtt.publish_battery(new_scale.battery_percent)
+                        if isinstance(scale_rssi, int):
+                            self.mqtt.publish_rssi(scale_rssi)
                         active_prof = self.active_profile()
                         if active_prof is not None:
                             self.mqtt.publish_active_profile(active_prof.name)
@@ -1500,7 +1512,7 @@ def create_app(
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.3.1", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.3.2", lifespan=lifespan)
     app.state.orchestrator = orchestrator
     app.state.auth = auth
 
@@ -1585,6 +1597,12 @@ def create_app(
             media_type="application/javascript",
             headers={"Cache-Control": "public, max-age=86400"},
         )
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    @app.get("/apple-touch-icon.png", include_in_schema=False)
+    @app.get("/apple-touch-icon-precomposed.png", include_in_schema=False)
+    async def browser_icons() -> Response:
+        return Response(status_code=204)
 
     @app.get("/status")
     async def get_status(request: Request) -> dict[str, Any]:

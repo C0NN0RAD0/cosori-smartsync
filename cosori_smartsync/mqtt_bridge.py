@@ -126,6 +126,20 @@ def build_discovery_messages(
             },
         ),
         (
+            f"{discovery_prefix}/sensor/{prefix}/rssi/config",
+            {
+                "name": "Signal Strength",
+                "unique_id": f"{prefix}_rssi",
+                "state_topic": f"{prefix}/scale/rssi",
+                "unit_of_measurement": "dBm",
+                "device_class": "signal_strength",
+                "state_class": "measurement",
+                "entity_category": "diagnostic",
+                "device": device,
+                **availability,
+            },
+        ),
+        (
             f"{discovery_prefix}/sensor/{prefix}/active_food/config",
             {
                 "name": "Active Food",
@@ -332,6 +346,13 @@ class MqttBridge:
         self._enqueue(
             f"{self.config.prefix}/scale/battery",
             str(int(percent)),
+            retain=True,
+        )
+
+    def publish_rssi(self, rssi: int) -> None:
+        self._enqueue(
+            f"{self.config.prefix}/scale/rssi",
+            str(int(rssi)),
             retain=True,
         )
 
