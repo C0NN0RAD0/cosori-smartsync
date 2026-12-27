@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.3
+- Added optional WebUI & HTTP API password protection (`WEB_PASSWORD` / `web_password`) with a dark-mode login screen, 30-day signed `HttpOnly` cookie, and `Authorization: Bearer` / `X-API-Key` / Basic Auth support for iOS Shortcuts and `curl`.
+- Added `AUTH_BYPASS_HOSTS` / `auth_bypass_hosts` for bypassing auth by IP, CIDR subnet, or hostname (resolved via DNS with a 60s cache).
+- Home Assistant Ingress requests (`172.30.32.2` with `X-Ingress-Path`) automatically bypass the login screen.
+
 ## 0.2.2
 - Fixed a BlueZ/Linux disconnect race where a transient/pre-connect `Connected=False` callback during `connect()` dropped the scale immediately in the UI and Home Assistant while leaving it connected in BlueZ.
 - Suppressed noisy `GET /status` 200 OK polling lines from access logs (still visible when `log_level: DEBUG`).

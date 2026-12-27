@@ -168,6 +168,7 @@
           <span id="scaleDot" class="dot"></span>
           <span id="scaleLabel">Waiting for scale…</span>
         </span>
+        <button id="logoutBtn" class="btn-ghost" type="button" style="display:none">Lock</button>
       </div>
     </header>
 
@@ -302,6 +303,10 @@
 
     async function apiJson(url, opts = {}) {
       const res = await fetch(url, opts);
+      if (res.status === 401) {
+        window.location.reload();
+        throw new Error("Authentication required");
+      }
       let data = null;
       try { data = await res.json(); } catch (_) {}
       if (!res.ok) {
@@ -390,6 +395,7 @@
         const s = await apiJson("status");
         const sc = s.scale || {};
         $("dryPill").style.display = s.dry_run ? "inline-flex" : "none";
+        $("logoutBtn").style.display = (s.auth?.enabled && !s.auth?.bypassed) ? "inline-flex" : "none";
         $("scaleDot").className = sc.connected ? "dot on" : "dot";
         const bat = sc.battery_percent != null ? ` • ${sc.battery_percent}%` : "";
         $("scaleLabel").textContent = sc.connected ? `Connected${bat}` : "Waiting for scale…";
@@ -490,6 +496,10 @@
       $("resultsCard").style.display = "none";
     });
     $("refreshQuickBtn").addEventListener("click", loadQuickFoods);
+    $("logoutBtn").addEventListener("click", async () => {
+      await fetch("auth/logout", { method: "POST" });
+      window.location.reload();
+    });
 
     pollStatus();
     loadQuickFoods();

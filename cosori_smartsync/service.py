@@ -24,10 +24,11 @@ import time
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from auth import LOGIN_HTML, AuthConfig, AuthManager
 from mqtt_bridge import MqttBridge, MqttConfig
 from scale_client import CosoriScaleClient, Measurement
 from scanner import EvdevScanner, ScannerConfig
@@ -622,10 +623,18 @@ class SelectFoodRequest(BaseModel):
     )
 
 
+class LoginRequest(BaseModel):
+    password: str = Field(..., description="Configured WEB_PASSWORD.")
+
+
 UI_HTML_PATH = Path(__file__).resolve().parent / "ui.html"
 
 
-def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
+def create_app(
+    orchestrator: BridgeOrchestrator | None = None,
+    *,
+    auth: AuthManager | None = None,
+) -> FastAPI:
     """Create the FastAPI app wired to the given (or env-configured) orchestrator."""
     owns_lifecycle = orchestrator is None
 
@@ -642,6 +651,10 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
         scanner_cfg = ScannerConfig.from_env()
         scanner = EvdevScanner(scanner_cfg) if scanner_cfg.enabled else None
         orchestrator = BridgeOrchestrator(sparky, config, mqtt=mqtt, scanner=scanner)
+        if auth is None:
+            auth = AuthManager(AuthConfig.from_env())
+    elif auth is None:
+        auth = AuthManager(AuthConfig())
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -653,8 +666,59 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
             if owns_lifecycle:
                 await orchestrator.stop()
 
-    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.2", lifespan=lifespan)
+    app = FastAPI(title="Cosori SmartSync Bridge", version="0.2.3", lifespan=lifespan)
     app.state.orchestrator = orchestrator
+    app.state.auth = auth
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next: Any) -> Response:
+        if not auth.enabled or request.url.path in ("/auth/login", "/auth/logout"):
+            request.state.auth_bypassed = False
+            return await call_next(request)
+
+        client_ip = request.client.host if request.client else None
+        if await auth.is_bypassed(client_ip, request.headers):
+            request.state.auth_bypassed = True
+            return await call_next(request)
+
+        if auth.is_authenticated(request.headers, request.cookies):
+            request.state.auth_bypassed = False
+            return await call_next(request)
+
+        if request.method == "GET" and request.url.path == "/":
+            return HTMLResponse(
+                content=LOGIN_HTML,
+                status_code=200,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return JSONResponse(
+            content={"detail": "Authentication required"},
+            status_code=401,
+            headers={"WWW-Authenticate": 'Bearer realm="Cosori SmartSync"'},
+        )
+
+    @app.post("/auth/login")
+    async def login(body: LoginRequest, response: Response) -> dict[str, str]:
+        if not auth.enabled:
+            return {"status": "ok"}
+        if not auth.verify_password(body.password):
+            raise HTTPException(status_code=401, detail="Invalid password")
+        token = auth.create_session_token()
+        response.set_cookie(
+            key=auth.COOKIE_NAME,
+            value=token,
+            max_age=auth.config.cookie_max_age_seconds,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        return {"status": "ok"}
+
+    @app.post("/auth/logout")
+    async def logout(response: Response) -> dict[str, str]:
+        response.delete_cookie(key=auth.COOKIE_NAME, path="/")
+        return {"status": "ok"}
 
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
@@ -663,8 +727,13 @@ def create_app(orchestrator: BridgeOrchestrator | None = None) -> FastAPI:
         return HTMLResponse(content=UI_HTML_PATH.read_text(encoding="utf-8"))
 
     @app.get("/status")
-    async def get_status() -> dict[str, Any]:
-        return orchestrator.get_status()
+    async def get_status(request: Request) -> dict[str, Any]:
+        status = orchestrator.get_status()
+        status["auth"] = {
+            "enabled": auth.enabled,
+            "bypassed": bool(getattr(request.state, "auth_bypassed", False)),
+        }
+        return status
 
     @app.get("/foods/quick")
     async def quick_foods(limit: int = Query(default=10, ge=1, le=50)) -> dict[str, Any]:

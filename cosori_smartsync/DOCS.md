@@ -47,6 +47,15 @@ Plug a USB or 2.4GHz wireless barcode scanner into your Home Assistant host and 
 
 Restart the app after plugging in or changing the setting.
 
+## Security & Password Protection
+
+- **Home Assistant Sidebar (Ingress)** is already protected by your Home Assistant login.
+- **Direct port `8000` (LAN / iOS Shortcuts):** Set the optional `web_password` option to lock down both the WebUI and API:
+  - Browsers see a dark-mode login screen with a 30-day signed `HttpOnly` cookie (works cleanly with iOS Safari *Add to Home Screen*).
+  - Home Assistant Ingress requests (`172.30.32.2` with `X-Ingress-Path`) bypass the password automatically so you aren't prompted twice.
+  - Set `auth_bypass_hosts` to a comma-separated list of IPs, CIDRs (e.g. `192.168.1.0/24`), or hostnames to skip authentication for trusted devices.
+  - iOS Shortcuts / `curl` can authenticate with `Authorization: Bearer <password>`, `X-API-Key: <password>`, or HTTP Basic Auth.
+
 ## iOS Shortcuts / External API
 
 Port `8000` is optionally exposed for direct LAN requests (such as iOS Shortcuts):

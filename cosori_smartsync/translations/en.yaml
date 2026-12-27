@@ -68,6 +68,12 @@ configuration:
   reconnect_delay_seconds:
     name: BLE Reconnect Delay (s)
     description: Delay before retrying after a Bluetooth connection error (default 3.0).
+  web_password:
+    name: WebUI & API Password (Optional)
+    description: Protect the WebUI and HTTP API with a password (leave blank to disable). Home Assistant Ingress is bypassed automatically.
+  auth_bypass_hosts:
+    name: Auth Bypass Hosts / IPs (Optional)
+    description: Comma-separated IPs, CIDRs (e.g. 192.168.1.0/24), or hostnames allowed to bypass the web password.
   log_level:
     name: Log Level
     description: Logging verbosity (DEBUG enables verbose GET /status polling and BLE diagnostics).

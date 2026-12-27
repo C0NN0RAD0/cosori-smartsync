@@ -175,6 +175,8 @@ action:
 | `SCANNER_DEVICE` | *(disabled)* | Linux `evdev` HID scanner (`auto` or `/dev/input/...`) |
 | `SCANNER_GRAB` | `true` | Exclusively grab the `evdev` scanner device |
 | `HOST` / `PORT` | `0.0.0.0` / `8000` | HTTP bind address and port |
+| `WEB_PASSWORD` | *(disabled)* | Optional password for WebUI & HTTP API (login cookie + Bearer / `X-API-Key` / Basic Auth) |
+| `AUTH_BYPASS_HOSTS` | *(unset)* | Comma-separated IPs, CIDRs (e.g. `192.168.1.0/24`), or hostnames exempt from `WEB_PASSWORD` |
 | `MQTT_HOST` | *(disabled)* | MQTT broker hostname to enable HA auto-discovery |
 | `MQTT_PORT` | `1883` | MQTT broker port |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | *(unset)* | Optional MQTT credentials |
