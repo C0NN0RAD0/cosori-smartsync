@@ -907,8 +907,8 @@ class CosoriScaleClient:
         on_weight: Callable[[Measurement], Any] | None = None,
         on_preset_select: Callable[[ScalePreset], Any] | None = None,
         on_disconnect: Callable[[], Any] | None = None,
-        keepalive_interval: float = 0.30,
-        min_push_interval: float = 0.08,
+        keepalive_interval: float = 0.15,
+        min_push_interval: float = 0.075,
     ) -> None:
         self._device_or_address = device_or_address
         self._mac_address = self._resolve_mac_address(device_or_address, mac_address)
@@ -1186,15 +1186,17 @@ class CosoriScaleClient:
         )
 
         self.active_preset_index = None
+        was_active = self._active_profile is not None
         self._active_profile = profile
-        await self.request(
-            CMD_SET_SAVE_STATE,
-            b"\x01",
-            response_optional=True,
-            timeout=1.0,
-            max_chunk_size=20,
-            inter_chunk_delay=0.005,
-        )
+        if not was_active:
+            await self.request(
+                CMD_SET_SAVE_STATE,
+                b"\x01",
+                response_optional=True,
+                timeout=1.0,
+                max_chunk_size=20,
+                inter_chunk_delay=0.005,
+            )
         await self._push_food_context(profile, self.latest_weight_g or 0.0)
         self._weight_changed_event.clear()
         self._ensure_nutrition_task()
@@ -1274,6 +1276,35 @@ class CosoriScaleClient:
         inter_chunk_delay: float = 0.0,
     ) -> None:
         """Send a VSV3 frame without waiting for a response."""
+        if not self._ble_connected or self._write_char is None:
+            raise CosoriNotConnectedError("The scale is not connected")
+
+        async with self._command_lock:
+            seq = self._next_sequence()
+            frame = self._build_outbound_frame(
+                command=command,
+                sequence=seq,
+                payload=payload,
+                key_type=key_type,
+                flags=flags,
+            )
+            await self._write_frame(
+                frame,
+                max_chunk_size=max_chunk_size,
+                inter_chunk_delay=inter_chunk_delay,
+            )
+
+    async def _send_push(
+        self,
+        command: int,
+        payload: bytes = b"",
+        *,
+        key_type: int = 1,
+        flags: int = FLAGS_PUSH,
+        max_chunk_size: int | None = 20,
+        inter_chunk_delay: float = 0.0,
+    ) -> None:
+        """Send a serialized fire-and-forget VSV3 push frame without waiting for ACK."""
         if not self._ble_connected or self._write_char is None:
             raise CosoriNotConnectedError("The scale is not connected")
 
@@ -1704,9 +1735,8 @@ class CosoriScaleClient:
 
         if decoded.command == CMD_LIVE_MEASUREMENT:
             meas = parse_measurement(payload)
-            prev_weight = self.latest_weight_g
             self._apply_measurement(meas)
-            if self._active_profile is not None and meas.weight_g != prev_weight:
+            if self._active_profile is not None:
                 self._weight_changed_event.set()
             if self._on_weight is not None:
                 self._dispatch_callback(self._on_weight, meas)
@@ -1774,15 +1804,13 @@ class CosoriScaleClient:
     ) -> None:
         scaled = profile.scaled_for_weight(weight_g)
         payload = encode_food_context(profile.name, scaled)
-        await self.request(
+        await self._send_push(
             CMD_SET_FOOD_CONTEXT,
             payload,
             key_type=1,
             flags=FLAGS_PUSH,
-            response_optional=True,
-            timeout=1.0,
             max_chunk_size=20,
-            inter_chunk_delay=0.005,
+            inter_chunk_delay=0.0,
         )
         self._last_push_monotonic = time.monotonic()
 
