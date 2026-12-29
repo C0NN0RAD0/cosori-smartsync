@@ -6,6 +6,7 @@ Swagger UI sparkyfit docs.pdf
 json.json
 sparky-openapi.json
 /tests
+/SparkyFitness/
 
 # Python / virtual environments / caches
 __pycache__/
